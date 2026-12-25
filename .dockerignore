@@ -6,3 +6,6 @@ deploy
 **/__pycache__
 .git
 visitor-page
+package.json
+package-lock.json
+amplify.jsonc

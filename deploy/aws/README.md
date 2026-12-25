@@ -64,8 +64,8 @@ This puts the page your visitors open on AWS Amplify. Dograh and the avatar stay
 
 1. In the studio, copy the link of the **Talk to avatar** button. It looks like `https://1-2-3-4.sslip.io/avatar/live/0123456789ab`.
 2. In the Amplify console open the `m4avatar` app and add an environment variable named `AVATAR_LINK` with that link as its value. Add it for both preview and production.
-3. Create a new deployment by uploading `m4avatar-amplify-page.zip`. Use that file as it is. The big `m4avatar.zip` is for the server and fails on Amplify.
-   Or connect the app to the GitHub repository and set its **Root directory** to `visitor-page`. Amplify then rebuilds the page after each push. Without that setting it fails, because the repository's top folder has no `package.json`.
+3. Create a new deployment by uploading `m4avatar-amplify-page.zip`. Use that file as it is. The big `m4avatar.zip` is for the server.
+   Or connect the app to the GitHub repository. Leave **Root directory** as it is, or set it to `visitor-page`. Amplify then rebuilds the page after each push.
 4. Copy the address Amplify gives the page, then in CloudShell allow it to start calls:
 
    ```
@@ -75,7 +75,7 @@ This puts the page your visitors open on AWS Amplify. Dograh and the avatar stay
    Repeat for each address, for example preview, production and your own domain. Calls in progress drop each time.
 5. Open the page and make a call.
 
-If the page says "not connected to an avatar yet", `AVATAR_LINK` was missing when it was built. Set it and redeploy. If it says "cannot be reached", step 4 is missing for that address.
+If the page says it is "not connected to an avatar yet", `AVATAR_LINK` was missing when it was built. Set it and redeploy. If it says "cannot be reached", step 4 is missing for that address.
 
 After deleting and re-adding an avatar, or moving the server to another domain, update `AVATAR_LINK` and redeploy.
 

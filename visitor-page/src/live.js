@@ -4,7 +4,7 @@ export function talkPage(base,id,mode='dograh'){
 const $=id=>document.getElementById(id)
 let pc,mic,over=true,capT
 $('still').src=base+`api/avatars/${id}/poster`
-fetch(base+`api/avatars/${id}`).then(r=>r.json()).catch(()=>({error:'The avatar cannot be reached right now. Please try again later.'})).then(a=>{if(a.name)document.title='Talk to '+a.name;if(a.error||a.state!=='ready'){say(a.error||'This avatar is still being prepared.',1);$('start').hidden=true}})
+fetch(base+`api/avatars/${id}`).then(r=>r.json()).catch(()=>({error:'The avatar cannot be reached right now. Please try again later.'})).then(a=>{if(a.name)document.title='Talk to '+a.name;if(a.error||a.state!=='ready'){say(a.error||'This avatar is still being prepared.',1);$('start').hidden=true;document.body.classList.add('off')}})
 if(mode==='audio')$('say').textContent='The avatar will speak your recording.';if(mode==='echo')$('say').textContent='The avatar will repeat what you say. Use headphones.'
 function say(t,bad){$('say').textContent=t;$('say').className=bad?'error':''}
 function ui(live){$('start').hidden=live;$('end').hidden=$('mute').hidden=!live}

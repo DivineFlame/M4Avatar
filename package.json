@@ -1,0 +1,11 @@
+{
+  "name": "m4avatar-repo",
+  "private": true,
+  "description": "Lets Amplify build visitor-page when the whole repository is deployed. The avatar app and Dograh are not Node programs; see deploy/aws/README.md.",
+  "scripts": {
+    "build": "npm --prefix visitor-page ci && npm --prefix visitor-page run build -- --outDir ../dist --emptyOutDir"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

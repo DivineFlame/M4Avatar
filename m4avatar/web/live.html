@@ -7,7 +7,9 @@ video{opacity:0;transition:opacity .3s}video.on{opacity:1}
 #cap{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);max-width:min(720px,92%);background:#000b;padding:8px 14px;border-radius:8px;text-align:center}
 .bar{display:flex;gap:14px;align-items:center;justify-content:center;flex-wrap:wrap;padding:20px;min-height:92px}
 .bar button{padding:12px 22px}#end{background:#b3331f;border-color:#b3331f;color:#fff}#start{background:#4cc79a;border-color:#4cc79a;color:#06231a}
-#say{margin:0}#say.error{color:#ff9a86}</style></head><body>
+#say{margin:0}#say.error{color:#ff9a86}
+/* nothing to show yet: the message takes the whole page */
+body.off .stage{display:none}body.off .bar{flex-direction:column;align-content:center;min-height:100dvh}body.off #say{font-size:22px;max-width:560px;text-align:center}</style></head><body>
 <div class="stage"><img id="still" alt=""><video id="v" autoplay playsinline></video><div id="cap" hidden></div></div>
 <div class="bar"><p id="say" role="status">Your browser will ask to use the microphone.</p><button id="start">Start talking</button><button id="mute" hidden aria-pressed="false">Mute</button><button id="end" hidden>End</button></div>
 <script type="module">

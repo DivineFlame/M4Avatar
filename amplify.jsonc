@@ -1,0 +1,10 @@
+{
+  // Builds the visitor page from the top folder of the repository.
+  // visitor-page/amplify.jsonc does the same when Root directory is set to visitor-page.
+  "name": "m4avatar",
+  "deploy": {
+    "install": "npm install",
+    "build": "npm run build",
+    "output_directory": "dist"
+  }
+}
