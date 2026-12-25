@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Talk to avatar</title><link rel="icon" href="data:,"><link rel="stylesheet" href="../web/style.css"><style>
+html body{background:#0c110f;color:#eef3f0;min-height:100dvh;display:grid;grid-template-rows:1fr auto;color-scheme:dark}
+.stage{position:relative;display:grid;place-items:center;min-height:0;overflow:hidden}
+video,.stage img{grid-area:1/1;width:100%;height:100%;max-height:calc(100dvh - 92px);object-fit:contain}
+video{opacity:0;transition:opacity .3s}video.on{opacity:1}
+#cap{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);max-width:min(720px,92%);background:#000b;padding:8px 14px;border-radius:8px;text-align:center}
+.bar{display:flex;gap:14px;align-items:center;justify-content:center;flex-wrap:wrap;padding:20px;min-height:92px}
+.bar button{padding:12px 22px}#end{background:#b3331f;border-color:#b3331f;color:#fff}#start{background:#4cc79a;border-color:#4cc79a;color:#06231a}
+#say{margin:0}#say.error{color:#ff9a86}</style></head><body>
+<div class="stage"><img id="still" alt=""><video id="v" autoplay playsinline></video><div id="cap" hidden></div></div>
+<div class="bar"><p id="say" role="status">Your browser will ask to use the microphone.</p><button id="start">Start talking</button><button id="mute" hidden aria-pressed="false">Mute</button><button id="end" hidden>End</button></div>
+<script type="module">
+import {talkPage} from '../web/live.js'
+talkPage(new URL('../',location).href,location.pathname.split('/').pop(),new URLSearchParams(location.search).get('mode')||'dograh')
+</script></body></html>

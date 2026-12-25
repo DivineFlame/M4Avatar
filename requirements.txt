@@ -1,0 +1,5 @@
+aiohttp>=3.10
+aiortc>=1.13
+mediapipe>=0.10.21
+numpy>=1.26
+scikit-learn>=1.4

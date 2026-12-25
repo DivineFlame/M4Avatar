@@ -1,0 +1,8 @@
+.venv
+data
+samples
+tests
+deploy
+**/__pycache__
+.git
+visitor-page

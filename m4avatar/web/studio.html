@@ -1,0 +1,65 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>M4Avatar studio</title><link rel="icon" href="data:,"><link rel="stylesheet" href="web/style.css"></head><body><main>
+<h1>M4Avatar studio</h1>
+<p class="soft">Turn a video of a person into an avatar that speaks with your Dograh agent's voice.</p>
+
+<section id="avatars" aria-live="polite"></section>
+
+<section class="card"><h2>Add a video</h2>
+<p class="soft small">3 to 4 minutes, one uncut take, camera fixed, face well lit and looking at the lens. Best order: 15 seconds still and silent, 6 slow nods, 2 to 3 minutes of speech, 15 seconds still.</p>
+<form id="up">
+<label for="name">Avatar name</label><input id="name" type="text" maxlength="60" required>
+<label for="video">Video file</label><input id="video" type="file" accept="video/*,.mkv,.avi" required>
+<label class="check"><input id="consent" type="checkbox" required><span>The person in this video has agreed to an AI avatar being made of their face.</span></label>
+<div class="row"><button class="go">Create avatar</button></div>
+<div id="upstate" hidden><progress id="upbar" max="1"></progress><p class="small soft" id="uptext"></p></div>
+<p class="error" id="uperr" role="alert"></p></form></section>
+
+<section class="card"><h2>Voice agent</h2><p id="dstate" class="small"></p>
+<form id="dg">
+<label for="embed">Dograh embed code</label>
+<p class="soft small">In Dograh, open the agent, then Settings, Add to Website, Configure Widget. Choose Voice, save, and paste the code here.</p>
+<textarea id="embed" spellcheck="false" autocomplete="off"></textarea>
+<details class="small" style="margin-top:12px"><summary>Server address and domain</summary>
+<label for="durl">Dograh server address</label><input id="durl" type="url" placeholder="http://localhost:8000">
+<label for="origin">Website address allowed in Dograh</label><input id="origin" type="url">
+<p class="soft small">Fill this in only if Allowed Domains is set in Dograh. Otherwise this page's own address is used.</p></details>
+<div class="row"><button class="go">Check and save</button><span id="dok" class="ok" role="status"></span></div>
+<p class="error" id="derr" role="alert"></p></form></section>
+
+<section class="card"><h2>Test without Dograh</h2>
+<p class="soft small">Choose any speech recording, then press Test with recording on an avatar. The avatar will speak it.</p>
+<input id="audio" type="file" accept="audio/*" aria-label="Speech recording"><p id="astate" class="small" role="status"></p></section>
+</main>
+<script>
+const $=id=>document.getElementById(id), el=(t,p={},...k)=>{const e=Object.assign(document.createElement(t),p);e.append(...k);return e}
+async function api(m,u,b){const r=await fetch(u,{method:m,...(b?{body:b instanceof FormData?b:JSON.stringify(b)}:{})});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||'Something went wrong. Please try again.');return j}
+let last='',timer
+async function load(){clearTimeout(timer);let L;try{L=await api('GET','api/avatars')}catch{timer=setTimeout(load,4000);return}
+ const s=JSON.stringify(L);if(s!==last){last=s;$('avatars').replaceChildren(...L.map(card))}
+ if(L.some(a=>a.state==='working'))timer=setTimeout(load,1500)}
+function card(a){const b=el('div'),im=a.state==='ready'?el('img',{src:`api/avatars/${a.id}/poster`,alt:''}):el('div',{className:'blank'})
+ b.append(el('h2',{textContent:a.name}))
+ if(a.state==='working')b.append(el('progress',{max:1,value:a.progress}),el('p',{className:'small soft',textContent:a.step+'. A 4 minute video takes a few minutes.'}))
+ if(a.state==='failed')b.append(el('p',{className:'error',textContent:a.error}))
+ if(a.state==='ready'){const r=a.report
+  b.append(el('p',{className:'small soft',textContent:`${Math.round(r.speech_seconds)} seconds of speech, ${r.nods} filmed ${r.nods===1?'nod':'nods'}, ${r.mouth_pictures} mouth pictures`}))
+  if(r.notes.length)b.append(el('ul',{className:'notes small'},...r.notes.map(n=>el('li',{textContent:n}))))}
+ const row=el('div',{className:'row'})
+ if(a.state==='ready')row.append(el('a',{className:'button go',href:`live/${a.id}`,textContent:'Talk to avatar'}),el('a',{className:'button',href:`live/${a.id}?mode=audio`,textContent:'Test with recording'}),el('a',{className:'button',href:`live/${a.id}?mode=echo`,textContent:'Repeat my voice'}))
+ row.append(el('button',{className:'plain',textContent:'Delete',onclick:async e=>{const x=e.target;if(!x.dataset.sure){x.dataset.sure=1;x.textContent='Delete this avatar and its video?';setTimeout(()=>{delete x.dataset.sure;x.textContent='Delete'},5000);return}
+  try{await api('DELETE',`api/avatars/${a.id}`)}catch(err){x.textContent=err.message}load()}}))
+ b.append(row);return el('div',{className:'card avatar'},im,b)}
+$('up').onsubmit=e=>{e.preventDefault();$('uperr').textContent='';const f=new FormData();f.append('name',$('name').value);f.append('consent',$('consent').checked?'yes':'no');f.append('video',$('video').files[0])
+ const x=new XMLHttpRequest(),btn=e.target.querySelector('button');btn.disabled=true;$('upstate').hidden=false
+ x.upload.onprogress=v=>{$('upbar').value=v.loaded/v.total;$('uptext').textContent=`Uploading ${Math.round(100*v.loaded/v.total)}%`}
+ x.onloadend=()=>{btn.disabled=false;$('upstate').hidden=true;let j={};try{j=JSON.parse(x.responseText)}catch{}
+  if(x.status===200){e.target.reset();load();scrollTo({top:0,behavior:'smooth'})}else $('uperr').textContent=j.error||'The upload stopped. Please try again.'}
+ x.open('POST','api/avatars');x.send(f)}
+function dstate(s){if(s.inside){document.querySelector('#dg details').hidden=true;$('durl').disabled=$('origin').disabled=true}$('dstate').textContent=s.connected?`Connected to ${s.inside?'the Dograh on this server':s.dograh_url}`:'Not connected yet.';$('dstate').className='small '+(s.connected?'ok':'soft');$('durl').value=s.dograh_url;$('origin').value=s.origin}
+$('dg').onsubmit=async e=>{e.preventDefault();$('derr').textContent=$('dok').textContent='';const b=e.target.querySelector('button');b.disabled=true
+ const v={embed:$('embed').value,origin:$('origin').value};if(!/dograh-widget\.js/.test(v.embed))v.dograh_url=$('durl').value
+ try{dstate(await api('PUT','api/settings',v));$('embed').value='';$('dok').textContent='Dograh accepted the code.'}catch(x){$('derr').textContent=x.message}b.disabled=false}
+$('audio').onchange=async e=>{const f=new FormData();f.append('audio',e.target.files[0]);$('astate').textContent='Uploading';try{await api('POST','api/test-audio',f);$('astate').textContent='Recording ready.'}catch(x){$('astate').textContent=x.message}}
+load();api('GET','api/settings').then(dstate)
+</script></body></html>

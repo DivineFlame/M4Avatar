@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: M4Avatar and Dograh on one server. Normally created by deploy.sh.
+
+Parameters:
+  AdminEmail: { Type: String, AllowedPattern: '^[^@\s"$`\\]+@[^@\s"$`\\]+\.[^@\s"$`\\]+$' }
+  InstanceType: { Type: String, Default: m7i.xlarge }
+  DiskGB: { Type: Number, Default: 80, MinValue: 50, MaxValue: 1000 }
+  MaxCalls: { Type: Number, Default: 2, MinValue: 1, MaxValue: 50 }
+  ImageId: { Type: "AWS::EC2::Image::Id", Description: Ubuntu 24.04 (x86) }
+  Zone: { Type: "AWS::EC2::AvailabilityZone::Name" }
+  PackageBucket: { Type: String }
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref "AWS::StackName" }]
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Gateway }
+  Subnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Ref Zone
+      Tags: [{ Key: Name, Value: !Ref "AWS::StackName" }]
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  InternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties: { RouteTableId: !Ref RouteTable, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway }
+  SubnetRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
+
+  # No SSH. Administration goes through AWS Session Manager.
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web pages and live calls
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: Certificate renewal and redirect to https }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: Web pages }
+        - { IpProtocol: tcp, FromPort: 3478, ToPort: 3478, CidrIp: 0.0.0.0/0, Description: Call relay }
+        - { IpProtocol: udp, FromPort: 3478, ToPort: 3478, CidrIp: 0.0.0.0/0, Description: Call relay }
+        - { IpProtocol: tcp, FromPort: 5349, ToPort: 5349, CidrIp: 0.0.0.0/0, Description: Call relay encrypted }
+        - { IpProtocol: udp, FromPort: 5349, ToPort: 5349, CidrIp: 0.0.0.0/0, Description: Call relay encrypted }
+        - { IpProtocol: udp, FromPort: 49152, ToPort: 49200, CidrIp: 0.0.0.0/0, Description: Relayed calls }
+        - { IpProtocol: udp, FromPort: 50000, ToPort: 50099, CidrIp: 0.0.0.0/0, Description: Avatar video }
+
+  Password:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: M4Avatar studio password, also the first Dograh password
+      GenerateSecretString: { PasswordLength: 24, ExcludePunctuation: true }
+
+  ServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: "sts:AssumeRole" }]
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"]
+      Policies:
+        - PolicyName: read-package-and-password
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - { Effect: Allow, Action: "s3:GetObject", Resource: !Sub "arn:${AWS::Partition}:s3:::${PackageBucket}/m4avatar.zip" }
+              - { Effect: Allow, Action: "secretsmanager:GetSecretValue", Resource: !Ref Password }
+  ServerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref ServerRole] }
+
+  Address:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Ref "AWS::StackName" }]
+  AddressAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties: { AllocationId: !GetAtt Address.AllocationId, InstanceId: !Ref Server }
+
+  Server:
+    Type: AWS::EC2::Instance
+    DependsOn: [InternetRoute, SubnetRoutes]
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref Subnet
+      SecurityGroupIds: [!Ref Firewall]
+      IamInstanceProfile: !Ref ServerProfile
+      # Containers cannot reach the server's AWS credentials: tokens are required and stop at the first hop.
+      MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1 }
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          # The disk holds the videos, agents and recordings, so it outlives the server.
+          Ebs: { VolumeType: gp3, VolumeSize: !Ref DiskGB, Encrypted: true, DeleteOnTermination: false }
+      PropagateTagsToVolumeOnCreation: true
+      Tags: [{ Key: Name, Value: !Ref "AWS::StackName" }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          cat > /usr/local/sbin/m4avatar-update <<'SCRIPT'
+          #!/bin/bash
+          # Installs or updates M4Avatar and Dograh from the package in S3. Safe to run again.
+          exec 9>/run/m4avatar-update.lock; flock 9
+          touch /var/log/m4avatar-install.log; chmod 600 /var/log/m4avatar-install.log
+          exec > >(tee -a /var/log/m4avatar-install.log) 2>&1
+          rm -f /run/m4avatar-failed
+          set -euo pipefail
+          export HOME=/root PATH="$PATH:/snap/bin" AWS_DEFAULT_REGION="${AWS::Region}" DEBIAN_FRONTEND=noninteractive
+          trap 'echo "INSTALL FAILED"; touch /run/m4avatar-failed' ERR
+          echo "== $(date -u) starting"
+          # Internet access begins once the fixed address is attached
+          meta() { curl -sf -m 3 -H "X-aws-ec2-metadata-token: $(curl -sf -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)" "http://169.254.169.254/latest/meta-data/$1"; }
+          for i in $(seq 120); do [ "$(meta public-ipv4 || true)" = "${Address}" ] && break; sleep 5; done
+          if ! command -v docker >/dev/null || ! command -v unzip >/dev/null || ! docker compose version >/dev/null 2>&1; then
+            apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=5 update
+            apt-get -o DPkg::Lock::Timeout=300 -o Acquire::Retries=5 install -y docker.io docker-compose-v2 docker-buildx unzip openssl python3 curl
+          fi
+          if ! command -v aws >/dev/null; then
+            for i in 1 2 3 4 5; do snap install aws-cli --classic && break; sleep 15; done
+          fi
+          aws s3 cp --only-show-errors "s3://${PackageBucket}/m4avatar.zip" /root/m4avatar.zip
+          mkdir -p /opt && unzip -qo /root/m4avatar.zip -d /opt
+          export SERVER_IP="${Address}" ADMIN_EMAIL="${AdminEmail}" M4_MAX_CALLS="${MaxCalls}"
+          ADMIN_PASSWORD="$(aws secretsmanager get-secret-value --secret-id "${Password}" --query SecretString --output text)"
+          export ADMIN_PASSWORD
+          bash /opt/m4avatar/deploy/server/install.sh
+          echo "INSTALL FINISHED"
+          SCRIPT
+          chmod 700 /usr/local/sbin/m4avatar-update
+          /usr/local/sbin/m4avatar-update
+
+Outputs:
+  ServerId: { Value: !Ref Server }
+  ServerIp: { Value: !Ref Address }
+  PasswordId: { Value: !Ref Password }

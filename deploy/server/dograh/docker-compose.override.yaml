@@ -1,0 +1,50 @@
+# Added for M4Avatar. Docker Compose merges this with Dograh's own docker-compose.yaml.
+#  - fixes the Dograh version  - restarts everything after a reboot
+#  - closes ports that only containers need  - adds the avatar app
+services:
+  postgres: { restart: unless-stopped, ports: !reset [] }
+  redis: { restart: unless-stopped, ports: !reset [] }
+  minio: { restart: unless-stopped, ports: !reset [] }
+  nginx: { restart: unless-stopped }
+  api:
+    image: dograhai/dograh-api:1.55.0
+    restart: unless-stopped
+    ports: !override ["127.0.0.1:8000:8000"]
+    environment:
+      UI_APP_URL: "${PUBLIC_BASE_URL:-}"
+      POSTHOG_API_KEY: ""   # ENABLE_TELEMETRY=false alone does not stop the api's usage reports
+  # Fixed addresses here and for the avatar: they are the only two private ones the relay may
+  # reach (itself, for calls where both sides use the relay). See turnserver.remote.conf.template.
+  coturn: { restart: unless-stopped, networks: { app-network: { ipv4_address: 172.30.55.11 } } }
+  ui:
+    image: dograhai/dograh-ui:1.55.0
+    restart: unless-stopped
+    ports: !reset []
+
+  avatar:
+    build: ../../..
+    image: m4avatar:local
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      M4_HOST: 0.0.0.0
+      M4_PASSWORD: "${M4_PASSWORD:?M4_PASSWORD must be set}"
+      M4_MAX_CALLS: "${M4_MAX_CALLS:-2}"
+      M4_PAGE_ORIGINS: "${M4_PAGE_ORIGINS:-}"
+      M4_PUBLIC_IP: "${SERVER_IP:-}"
+      M4_TURN_HOST: "${PUBLIC_HOST:-}"
+      M4_TURN_SECRET: "${TURN_SECRET:-}"
+      DOGRAH_INTERNAL_URL: http://api:8000
+      DOGRAH_ORIGIN: "${PUBLIC_BASE_URL:-}"
+    # Live video goes straight to these ports. The container only picks ports from
+    # this range, so each one is the same number inside and outside.
+    sysctls: { net.ipv4.ip_local_port_range: "50000 50099" }
+    ports: ["50000-50099:50000-50099/udp"]
+    volumes: [avatar-data:/data]
+    networks: { app-network: { ipv4_address: 172.30.55.10 } }
+
+volumes:
+  avatar-data:
+
+networks:
+  app-network: { ipam: { config: [{ subnet: 172.30.55.0/24 }] } }
