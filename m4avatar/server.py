@@ -37,7 +37,7 @@ PUBLIC_IP = os.environ.get("M4_PUBLIC_IP", "")              # this server's inte
 INSIDE = os.environ.get("DOGRAH_INTERNAL_URL", "").rstrip("/")   # a Dograh running next to this app
 TURN_HOST, TURN_SECRET = os.environ.get("M4_TURN_HOST", ""), os.environ.get("M4_TURN_SECRET", "")
 
-calls, loaded, jobs, queue_lock = set(), {}, {}, asyncio.Lock()
+calls, loaded, jobs, queue_lock, upload_locks = set(), {}, {}, asyncio.Lock(), {}
 
 
 def fail(msg, status=400):
@@ -110,32 +110,54 @@ async def save_part(part, path):
     return n
 
 
-async def create(req):
-    name, consent, src, aid = "", False, None, secrets.token_hex(6)
-    d = DATA / "avatars" / aid
-    try:
-        async for part in await req.multipart():
-            if part.name == "name":
-                name = (await part.text()).strip()[:60]
-            elif part.name == "consent":
-                consent = (await part.text()) == "yes"
-            elif part.name == "video":
-                if not consent:
-                    fail("Please confirm that the person in the video agrees to this.")
-                ext = Path(part.filename or "").suffix.lower()
-                if ext not in VIDEO:
-                    fail("Please choose a video file (MP4, MOV, WEBM, MKV or AVI).")
-                d.mkdir(parents=True); src = d / f"source{ext}"
-                await save_part(part, src)
-        if not src:
-            fail("No video was received.")
-    except BaseException:
-        shutil.rmtree(d, ignore_errors=True)
-        raise
-    (d / "info.json").write_text(json.dumps({"name": name or "Avatar", "created": time.time(), "consent_confirmed": True}))
-    write_status(d, state="working", progress=0, step="Waiting")
-    jobs[aid] = asyncio.create_task(run_job(aid, d, src, name or "Avatar"))
-    return web.json_response(describe(d))
+# A video arrives in short pieces, because web proxies such as Traefik (used by Dokploy) end any
+# request that takes longer than a minute. A piece that fails is sent again from where it stopped.
+async def upload_start(req):
+    b = await req.json()
+    if b.get("consent") is not True:
+        fail("Please confirm that the person in the video agrees to this.")
+    ext, size = Path(str(b.get("filename", ""))).suffix.lower(), b.get("size")
+    if ext not in VIDEO:
+        fail("Please choose a video file (MP4, MOV, WEBM, MKV or AVI).")
+    if not isinstance(size, int) or not 0 < size <= MAX_MB << 20:
+        fail("The file is empty." if size == 0 else f"The file is larger than {MAX_MB} MB.")
+    root = DATA / "uploads"; root.mkdir(parents=True, exist_ok=True)
+    for old in root.iterdir():                          # abandoned uploads
+        if time.time() - max(f.stat().st_mtime for f in (old, *old.iterdir())) > 86400:
+            await asyncio.to_thread(shutil.rmtree, old, True)
+    uid = secrets.token_hex(6); d = root / uid; d.mkdir()
+    (d / "upload.json").write_text(json.dumps({"name": str(b.get("name", "")).strip()[:60] or "Avatar", "ext": ext, "size": size}))
+    (d / "video").touch()
+    return web.json_response({"id": uid})
+
+
+async def upload_piece(req):
+    uid = req.match_info["id"]; d = DATA / "uploads" / uid
+    if not re.fullmatch(r"[a-f0-9]{12}", uid):
+        fail("This upload has expired. Please start again.", 404)
+    if (DATA / "avatars" / uid).is_dir():                # complete, but the answer to the last piece got lost
+        return web.json_response({"received": int(req.query["at"]) + (req.content_length or 0)})
+    if not d.is_dir():
+        fail("This upload has expired. Please start again.", 404)
+    info = json.loads((d / "upload.json").read_text()); f = d / "video"
+    async with upload_locks.setdefault(uid, asyncio.Lock()):
+        if not f.exists():
+            return web.json_response({"received": info["size"]})
+        at = f.stat().st_size
+        if req.query.get("at") == str(at):               # otherwise only report where to go on
+            with open(f, "ab") as out:
+                async for chunk in req.content.iter_chunked(1 << 20):
+                    at += len(chunk)
+                    if at > info["size"]:
+                        fail("More data arrived than expected. Please start again.")
+                    await asyncio.to_thread(out.write, chunk)
+        if at == info["size"]:
+            a = DATA / "avatars" / uid; a.mkdir(parents=True); src = a / f"source{info['ext']}"
+            f.rename(src); await asyncio.to_thread(shutil.rmtree, d); upload_locks.pop(uid, None)
+            (a / "info.json").write_text(json.dumps({"name": info["name"], "created": time.time(), "consent_confirmed": True}))
+            write_status(a, state="working", progress=0, step="Waiting")
+            jobs[uid] = asyncio.create_task(run_job(uid, a, src, info["name"]))
+        return web.json_response({"received": at})
 
 
 async def run_job(aid, d, src, name):
@@ -337,7 +359,7 @@ def make_app():
     app.on_response_prepare.append(share_with_pages)
     app.add_routes([web.get("/", page), web.get("/live/{id}", page), web.static("/web", WEB),
                     web.get("/healthz", lambda r: web.json_response({"ok": True, "calls": len(calls)})),
-                    web.get("/api/avatars", listing), web.post("/api/avatars", create), web.get("/api/avatars/{id}", one),
+                    web.get("/api/avatars", listing), web.post("/api/uploads", upload_start), web.put("/api/uploads/{id}", upload_piece), web.get("/api/avatars/{id}", one),
                     web.delete("/api/avatars/{id}", remove), web.get("/api/avatars/{id}/poster", poster),
                     web.get("/api/settings", get_settings), web.put("/api/settings", put_settings),
                     web.post("/api/test-audio", test_audio), web.post("/api/offer", offer), web.get("/web-ice", ice)])

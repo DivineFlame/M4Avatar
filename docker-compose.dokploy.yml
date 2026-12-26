@@ -1,0 +1,203 @@
+# Dograh 1.55.0 and the M4Avatar app for Dokploy. Steps: deploy/dokploy/README.md
+#
+# Based on Dograh's own docker-compose.yaml (BSD 2-Clause, see deploy/server/dograh/LICENSE).
+# Dokploy supplies the web address and certificate and passes the site to "m4avatar-web".
+# Only the call ports are opened on the server. All data lives in named volumes, because Dokploy
+# replaces this folder on every deployment.
+
+x-dograh-api: &dograh-api
+  image: dograhai/dograh-api:1.55.0
+  networks:
+    inside: { aliases: [m4-api] }
+
+x-dograh-env: &dograh-env
+  ENVIRONMENT: production
+  LOG_LEVEL: INFO
+  PUBLIC_HOST: "${DOMAIN:?Set DOMAIN in the Environment tab}"
+  PUBLIC_BASE_URL: "https://${DOMAIN}"
+  UI_APP_URL: "https://${DOMAIN}"
+  SERVER_IP: "${SERVER_IP:?Set SERVER_IP in the Environment tab}"
+  DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the Environment tab}@postgres:5432/postgres"
+  REDIS_URL: "redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the Environment tab}@redis:6379"
+  ENABLE_AWS_S3: "false"
+  MINIO_ENDPOINT: minio:9000
+  MINIO_ACCESS_KEY: dograh
+  MINIO_SECRET_KEY: "${MINIO_PASSWORD:?Set MINIO_PASSWORD in the Environment tab}"
+  MINIO_BUCKET: voice-audio
+  MINIO_SECURE: "false"
+  OSS_JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in the Environment tab}"
+  ENABLE_COTURN: "true"
+  FORCE_TURN_RELAY: "false"
+  TURN_SECRET: "${TURN_SECRET:?Set TURN_SECRET in the Environment tab}"
+  TELEPHONY_WS_TOKEN_SECRET: "${TELEPHONY_WS_TOKEN_SECRET:-}"
+  TELEPHONY_WS_TOKEN_ENFORCE: "${TELEPHONY_WS_TOKEN_ENFORCE:-false}"
+  FORWARDED_ALLOW_IPS: "*"        # only containers on the inside network can reach the api
+  FASTAPI_WORKERS: "2"            # nginx.conf lists one line per worker
+  ENABLE_TELEMETRY: "false"
+  POSTHOG_API_KEY: ""             # ENABLE_TELEMETRY=false alone does not stop the api's usage reports
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"   # fixed when the database is first created
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres"], interval: 3s, timeout: 3s, retries: 20 }
+    networks: [inside]
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}"]
+    environment: { REDISCLI_AUTH: "${REDIS_PASSWORD}" }
+    volumes: ["redis-data:/data"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 3s, timeout: 10s, retries: 20 }
+    networks: [inside]
+
+  minio:
+    image: dograhai/minio:2026.09.22
+    restart: unless-stopped
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: dograh
+      MINIO_ROOT_PASSWORD: "${MINIO_PASSWORD}"
+    volumes: ["minio-data:/data"]
+    healthcheck: { test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"], interval: 5s, timeout: 5s, retries: 12 }
+    networks:
+      inside: { aliases: [m4-minio] }
+
+  api:
+    <<: *dograh-api
+    restart: unless-stopped
+    environment:
+      <<: *dograh-env
+      ENABLE_SIGNUP: "false"      # the owner's account is made by "setup"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health').read()"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+  # Runs once per deployment and stops: makes the owner's Dograh account if there is no account yet.
+  setup:
+    image: dograhai/dograh-api:1.55.0
+    restart: "no"
+    environment:
+      <<: *dograh-env
+      ENABLE_SIGNUP: "true"
+      OWNER_EMAIL: "${ADMIN_EMAIL:?Set ADMIN_EMAIL in the Environment tab}"
+      OWNER_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in the Environment tab}"
+    command:
+      - python
+      - -c
+      - |
+        import asyncio, os
+        import asyncpg
+        from api.routes.auth import SignupRequest, signup
+
+        async def main():
+            db = await asyncpg.connect(os.environ["DATABASE_URL"].replace("+asyncpg", ""))
+            accounts = await db.fetchval("select count(*) from users where password_hash is not null")
+            await db.close()
+            if accounts:
+                return print("M4AVATAR: a Dograh account exists already, nothing to do")
+            await signup(SignupRequest(email=os.environ["OWNER_EMAIL"], password=os.environ["OWNER_PASSWORD"], name="Admin"))
+            print("M4AVATAR: the owner's Dograh account was created")
+
+        asyncio.run(main())
+    depends_on:
+      api: { condition: service_healthy }
+    networks: [inside]
+
+  ui:
+    image: dograhai/dograh-ui:1.55.0
+    restart: unless-stopped
+    environment:
+      HOSTNAME: 0.0.0.0
+      BACKEND_URL: http://api:8000
+      NODE_ENV: oss
+      ENABLE_TELEMETRY: "false"
+    depends_on:
+      api: { condition: service_healthy }
+    networks:
+      inside: { aliases: [m4-ui] }
+
+  # The call relay, for visitors whose network blocks direct video. It may reach only two private
+  # addresses: the avatar container and itself. Those two therefore have fixed addresses.
+  coturn:
+    image: coturn/coturn:4.8.0
+    restart: unless-stopped
+    command:
+      - -n
+      - --log-file=stdout
+      - --realm=dograh.com
+      - --external-ip=${SERVER_IP}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --min-port=49152
+      - --max-port=49200
+      - --fingerprint
+      - --no-cli
+      - --no-multicast-peers
+      - --no-tcp-relay
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --allowed-peer-ip=172.30.55.10
+      - --allowed-peer-ip=172.30.55.11
+    ports: ["3478:3478/udp", "3478:3478/tcp", "49152-49200:49152-49200/udp"]
+    networks:
+      inside: { ipv4_address: 172.30.55.11 }
+
+  avatar:
+    build: .
+    restart: unless-stopped
+    environment:
+      M4_HOST: 0.0.0.0
+      M4_PASSWORD: "${ADMIN_PASSWORD}"
+      M4_MAX_CALLS: "${MAX_CALLS:-2}"
+      M4_PAGE_ORIGINS: "${PAGE_ORIGINS:-}"
+      M4_PUBLIC_IP: "${SERVER_IP}"
+      M4_TURN_HOST: "${DOMAIN}"
+      M4_TURN_SECRET: "${TURN_SECRET}"
+      DOGRAH_INTERNAL_URL: http://api:8000
+      DOGRAH_ORIGIN: "https://${DOMAIN}"
+    # Live video goes straight to these ports, not through Dokploy. The container only picks ports
+    # from this range, so each one has the same number inside and outside.
+    sysctls: { net.ipv4.ip_local_port_range: "50000 50099" }
+    ports: ["50000-50099:50000-50099/udp"]
+    volumes: ["avatar-data:/data"]
+    networks:
+      inside: { ipv4_address: 172.30.55.10, aliases: [m4-avatar] }
+
+  # In Dokploy, add your domain to this service, port 80.
+  m4avatar-web:
+    build: deploy/dokploy
+    restart: unless-stopped
+    depends_on:
+      ui: { condition: service_started }
+      avatar: { condition: service_started }
+      setup: { condition: service_completed_successfully }
+    networks: [inside]
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:
+  avatar-data:
+
+networks:
+  inside:
+    # Other containers get addresses from the upper half, so they never take the two fixed ones.
+    ipam: { config: [{ subnet: 172.30.55.0/24, ip_range: 172.30.55.128/25 }] }

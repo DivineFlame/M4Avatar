@@ -86,3 +86,37 @@ def test_visitor_page_has_the_same_talk_page():
     from pathlib import Path
     root = Path(__file__).parents[1]
     assert (root / "m4avatar/web/live.js").read_bytes() == (root / "visitor-page/src/live.js").read_bytes()
+
+
+def test_video_arrives_in_pieces_and_resumes(monkeypatch, tmp_path):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from m4avatar import server
+    monkeypatch.setattr(server, "DATA", tmp_path); got = {}
+
+    async def run_job(aid, d, src, name):
+        got.update(video=src.read_bytes(), name=name, ext=src.suffix)
+    monkeypatch.setattr(server, "run_job", run_job)
+
+    async def go():
+        async with TestClient(TestServer(server.make_app())) as c:
+            start = {"name": "Maya", "consent": True, "filename": "me.MP4", "size": 10}
+            assert (await c.post("/api/uploads", json={**start, "consent": False})).status == 400
+            assert (await c.post("/api/uploads", json={**start, "filename": "me.exe"})).status == 400
+            url = "/api/uploads/" + (await (await c.post("/api/uploads", json=start)).json())["id"]
+            put = lambda at, b: c.put(f"{url}?at={at}", data=b)
+            assert (await (await put(0, b"01234")).json())["received"] == 5
+            assert (await (await put(0, b"01234")).json())["received"] == 5      # a repeated piece is not added twice
+            assert (await put(5, b"567890")).status == 400                       # more than announced
+            assert (await c.put("/api/uploads/..%2f..%2fx?at=0", data=b"x")).status == 404
+    asyncio.run(go())
+
+    async def whole():
+        async with TestClient(TestServer(server.make_app())) as c:
+            url = "/api/uploads/" + (await (await c.post("/api/uploads", json={"name": "", "consent": True, "filename": "a.mov", "size": 10})).json())["id"]
+            await c.put(url + "?at=0", data=b"01234")
+            for _ in range(2):                                                   # the last answer may get lost
+                assert (await (await c.put(url + "?at=5", data=b"56789")).json())["received"] == 10
+            await asyncio.sleep(0)
+    asyncio.run(whole())
+    assert got == {"video": b"0123456789", "name": "Avatar", "ext": ".mov"}
