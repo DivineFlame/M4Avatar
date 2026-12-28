@@ -301,6 +301,11 @@ def main(video, out, name, max_side="1280"):
         os.nice(10)                           # live calls on the same computer come first
     try:
         meta = build(video, out, name, int(max_side), lambda p, s: write_status(out, state="working", progress=round(p, 3), step=s))
+        try:
+            from .engine import view
+            view(out)                         # steady camera and framing, ready before the first visitor
+        except Exception:
+            traceback.print_exc()             # the first call works it out instead
         write_status(out, state="ready", progress=1, step="Ready", report=meta["report"])
     except Unusable as e:
         write_status(out, state="failed", error=str(e))

@@ -1,5 +1,6 @@
 """Live picture maker: real frames for the head, real mouth pictures chosen by the voice."""
 import json
+import os
 import random
 from pathlib import Path
 
@@ -11,6 +12,98 @@ from .media import FPS
 
 RBF = np.array(list(range(0, G.NO + G.NI)) + list(range(G.NO + G.NI, G.NO + G.NI + G.NJ, 2)))
 FADE = 6
+FRAME = os.environ.get("M4_FRAME", "chest")         # chest: show head and chest only; full: the whole filmed picture
+STEADY = os.environ.get("M4_STEADY", "1") != "0"    # hold a hand-held camera still
+VIEW = 1                                            # bump when view() changes, so saved views are worked out again
+
+
+def _faces(base_M, crop, subnasal, fw):
+    """Nose base and eye-corner distance of every base frame, in picture pixels."""
+    inv = [G.invert(m) for m in base_M]
+    c = np.array([[crop[0] / 2, subnasal]])
+    return np.array([G.apply(a, c)[0] for a in inv]), np.array([fw * np.hypot(*a[:, 0]) for a in inv])
+
+
+def _box(nose, eye, size):
+    """One fixed frame around head and chest: x0, y0, w, h. It never moves, or it would look like the camera moving."""
+    W, H = size
+    if FRAME == "full":
+        return 0, 0, W, H
+    E = float(np.median(eye))
+    top = np.percentile(nose[:, 1], 2) - 2.0 * E                 # the crown is about 1.5 eye widths above the nose
+    bottom = np.median(nose[:, 1]) + 3.1 * E                     # down to the middle of the chest
+    h = bottom - top
+    sway = np.ptp(np.percentile(nose[:, 0], [2, 98]))
+    w = max(h * .8, sway + 3.6 * E)                              # 4:5, wider only if the head moves a lot sideways
+    w, h = min(w, W), min(h, H)
+    x0 = float(np.clip(np.median(nose[:, 0]) - w / 2, 0, W - w)); y0 = float(np.clip(top, 0, H - h))
+    return int(round(x0)), int(round(y0)), int(w) // 2 * 2, int(h) // 2 * 2
+
+
+def _region(nose, eye, size):
+    """Background only: above the head, else beside it. None if the person fills the picture."""
+    W, H = size; E = float(np.median(eye))
+    above = int(np.percentile(nose[:, 1], 1) - 2.0 * E)
+    if above >= max(24, .06 * H):
+        return slice(0, above), slice(0, W)
+    low = int(np.percentile(nose[:, 1], 1) - .5 * E)
+    left, right = int(np.percentile(nose[:, 0], 1) - 1.8 * E), int(np.percentile(nose[:, 0], 99) + 1.8 * E)
+    if low >= 48 and max(left, W - right) >= 32:
+        return (slice(0, low), slice(0, left)) if left >= W - right else (slice(0, low), slice(right, W))
+    return None
+
+
+def _camera(base, base_off, region, size):
+    """How far the camera had moved in each base frame (picture pixels), measured on the background."""
+    n = len(base_off) - 1; W, H = size
+    k = 2 if W * H > 700_000 else 1                              # half size is plenty for large videos
+    flag = cv2.IMREAD_REDUCED_GRAYSCALE_2 if k == 2 else cv2.IMREAD_GRAYSCALE
+    ys, xs = slice(region[0].start // k, region[0].stop // k), slice(region[1].start // k, region[1].stop // k)
+    get = lambda i: cv2.imdecode(np.frombuffer(base, np.uint8, int(base_off[i + 1] - base_off[i]), int(base_off[i])), flag)[ys, xs].astype(np.float32)
+    ref = get(n // 2); win = cv2.createHanningWindow(ref.shape[::-1], cv2.CV_32F)
+    moved = np.full((n, 2), np.nan)
+    for i in range(n):
+        (dx, dy), r = cv2.phaseCorrelate(ref, get(i), win)
+        if r > .08:                                              # a clear match; otherwise leave it to the neighbours
+            moved[i] = dx * k, dy * k
+    ok = ~np.isnan(moved[:, 0])
+    if ok.sum() < n * .5:
+        return np.zeros((n, 2))
+    for c in range(2):
+        moved[~ok, c] = np.interp(np.flatnonzero(~ok), np.flatnonzero(ok), moved[ok, c])
+    moved -= np.median(moved, 0)
+    return np.clip(moved, -.05 * min(W, H), .05 * min(W, H))
+
+
+def view(d, base=None, base_off=None, base_M=None, meta=None):
+    """Steady camera and head-and-chest frame for one avatar, worked out once and saved as view.json."""
+    d = Path(d); p = d / "view.json"
+    try:
+        v = json.loads(p.read_text())
+        if (v["version"], v["frame"], v["steady"]) == (VIEW, FRAME, STEADY):
+            return v
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
+    if meta is None:
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    if base_M is None or base_off is None:
+        with np.load(d / "arrays.npz") as z:
+            base_M, base_off = z["base_M"], z["base_off"]
+    size = meta["width"], meta["height"]
+    nose, eye = _faces(base_M, meta["crop"], meta["subnasal"], meta["face"])
+    shift = np.zeros((len(base_M), 2)); region = _region(nose, eye, size) if STEADY else None
+    if region is not None:
+        shift = -_camera(base if base is not None else (d / "base.bin").read_bytes(), base_off, region, size)
+    v = dict(version=VIEW, frame=FRAME, steady=STEADY, box=list(_box(nose + shift, eye, size)), shift=np.round(shift, 2).tolist())
+    t = p.with_suffix(".tmp"); t.write_text(json.dumps(v)); os.replace(t, p)
+    return v
+
+
+def poster(d):
+    """The poster picture in the same frame as the live picture, as JPEG bytes."""
+    d = Path(d); x0, y0, w, h = view(d)["box"]
+    img = cv2.imread(str(d / "poster.jpg"))
+    return cv2.imencode(".jpg", img[y0:y0 + h, x0:x0 + w], [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
 
 
 class Avatar:
@@ -26,6 +119,14 @@ class Avatar:
         self.size = self.meta["width"], self.meta["height"]
         self.crop, self.fw = tuple(self.meta["crop"]), self.meta["face"]
         self.base = (d / "base.bin").read_bytes()
+        # hold the camera still and show head and chest: each filmed frame is moved into the shown frame,
+        # and the face positions are moved with it, so everything below works in the shown frame
+        v = view(d, self.base, self.base_off, self.base_M, self.meta)
+        x0, y0, w, h = v["box"]
+        self.move = np.asarray(v["shift"], float) - (x0, y0)
+        self.base_M = self.base_M.copy(); self.base_M[:, :, 2] -= np.einsum("nij,nj->ni", self.base_M[:, :, :2], self.move)
+        self.plain = (w, h) == self.size and not np.any(self.move)
+        self.size = w, h
         blob = (d / "bank.bin").read_bytes()
         self.bank = [cv2.imdecode(np.frombuffer(blob[a:b], np.uint8), 1) for a, b in zip(self.bank_off, self.bank_off[1:])]
         kinds = self.meta["clips"]
@@ -36,7 +137,11 @@ class Avatar:
         self.join = np.hstack([place * 12, self.base_pose / 2, self.base_eyes[:, None] * 12])
 
     def frame(self, i):
-        return cv2.imdecode(np.frombuffer(self.base, np.uint8, int(self.base_off[i + 1] - self.base_off[i]), int(self.base_off[i])), 1)
+        img = cv2.imdecode(np.frombuffer(self.base, np.uint8, int(self.base_off[i + 1] - self.base_off[i]), int(self.base_off[i])), 1)
+        if self.plain:
+            return img
+        dx, dy = self.move[i]
+        return cv2.warpAffine(img, np.float32([[1, 0, dx], [0, 1, dy]]), self.size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 class Director:
