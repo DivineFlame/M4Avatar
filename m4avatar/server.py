@@ -1,6 +1,7 @@
 """Web app: process videos, connect Dograh, talk to the avatar."""
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -16,7 +17,7 @@ import aiohttp
 from aiohttp import web
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 
-from . import engine
+from . import engine, rate
 from .dograh import DograhCall, DograhError, parse_embed
 from .engine import Avatar
 from .live import Conversation, Recording
@@ -39,6 +40,7 @@ INSIDE = os.environ.get("DOGRAH_INTERNAL_URL", "").rstrip("/")   # a Dograh runn
 TURN_HOST, TURN_SECRET = os.environ.get("M4_TURN_HOST", ""), os.environ.get("M4_TURN_SECRET", "")
 
 calls, loaded, jobs, queue_lock = set(), {}, {}, asyncio.Lock()
+asked = {}                                   # avatar -> (voice speed Dograh was given, when)
 
 
 def fail(msg, status=400):
@@ -72,6 +74,11 @@ def describe(d):
     if s["state"] == "working" and d.name not in jobs:
         s = {"state": "failed", "error": "Processing was interrupted because the app stopped. Please add the video again."}
     info = json.loads((d / "info.json").read_text()) if (d / "info.json").exists() else {}
+    if s.get("report") is not None and "speech_rate" not in s["report"]:      # avatars made before pace was measured
+        try:
+            s["report"]["speech_rate"] = json.loads((d / "speech.json").read_text()).get("rate")
+        except (FileNotFoundError, ValueError):
+            pass
     return {"id": d.name, "name": info.get("name", "Avatar"), "created": info.get("created", 0), **s}
 
 
@@ -79,7 +86,7 @@ def describe(d):
 async def guard(req, handler):
     """Studio pages and changes need the password, when one is set. The talk page stays open to visitors."""
     p = req.path
-    open_ = p.startswith(("/live/", "/web/")) or p in ("/api/offer", "/healthz", "/web-ice") or (req.method == "GET" and re.fullmatch(r"/api/avatars/\w+(/poster)?", p))
+    open_ = p.startswith(("/live/", "/web/")) or p in ("/api/offer", "/healthz", "/web-ice") or (req.method == "GET" and re.fullmatch(r"/api/avatars/\w+(/poster|/voice)?", p))
     if PASSWORD and not open_:
         try:
             given = base64.b64decode(req.headers.get("Authorization", "").removeprefix("Basic ")).decode().partition(":")[2]
@@ -175,6 +182,41 @@ async def poster(req):
     return web.Response(body=await asyncio.to_thread(engine.poster, d), content_type="image/jpeg")
 
 
+def agent_key(s):
+    """Which voice agent is connected: what was learned about one agent's pace is not used for another."""
+    return hashlib.sha256(s["dograh_token"].encode()).hexdigest()[:12] if s.get("dograh_token") else ""
+
+
+def agent_voice():
+    return rate.Voice(DATA / "agent-voice.json")
+
+
+async def voice(req):
+    """Dograh's pre-call data fetch: the voice speed that makes the agent talk at the filmed person's pace."""
+    d = folder(req.match_info["id"])
+    if describe(d)["state"] != "ready":
+        return web.json_response({})
+    pace = await asyncio.to_thread(rate.person, d)
+    if not pace:
+        return web.json_response({})                  # not measured: leave the agent as it is set in Dograh
+    key = agent_key(settings()); v = agent_voice()
+    speed = v.speed(key, pace["rate"]); asked[d.name] = (speed, time.monotonic())
+    log.info("voice speed %s for avatar %s (person %.2f syllables/s, agent %s)", speed, d.name, pace["rate"], v.data.get(key))
+    return web.json_response({"initial_context": {"avatar_speech_rate": pace["rate"]},
+                              "model_overrides": {"tts": {"settings": {"speed": speed}}}})
+
+
+async def learn_pace(aid, meter, started, key):
+    """After a call: how fast the agent really spoke at the speed it was given, so the next call matches better."""
+    speed, at = asked.get(aid, (None, 0))
+    if not key or speed is None or at < started:
+        log.info("call ended; Dograh did not ask for the voice speed, so the agent's pace was not adjusted")
+        return
+    heard = await asyncio.to_thread(meter.result)
+    if agent_voice().learn(key, heard, speed):
+        log.info("agent spoke %s at speed %s; learned for next calls", heard, speed)
+
+
 async def remove(req):
     d = folder(req.match_info["id"])
     if job := jobs.get(d.name):
@@ -261,11 +303,14 @@ async def offer(req):
         fail("This avatar is not ready yet.", 409)
     if len(calls) >= MAX_CALLS:
         fail("The avatar is busy with other visitors. Please try again in a few minutes.", 429)
-    s = settings(); make = None
+    s = settings(); make = None; meter = None
     if mode == "dograh":
         if not (s["dograh_url"] and s["dograh_token"]):
             fail("The Dograh voice agent is not connected yet.", 409)
-        make = lambda t, e: DograhCall(s["dograh_url"], s["dograh_token"], s["origin"] or str(req.url.origin()), t, e, same_host=bool(INSIDE))
+        # avatar_id lets Dograh ask this app for the voice speed that matches the person: see voice()
+        make = lambda t, e: DograhCall(s["dograh_url"], s["dograh_token"], s["origin"] or str(req.url.origin()), t, e,
+                                       same_host=bool(INSIDE), context={"avatar_id": d.name})
+        meter = rate.Meter()
     elif mode == "audio":
         if not (DATA / "test-audio.bin").exists():
             fail("Choose a sound file first.", 409)
@@ -285,7 +330,8 @@ async def offer(req):
         await pc.setRemoteDescription(RTCSessionDescription(b["sdp"], "offer"))
         if not mic:
             fail("No microphone was offered by the browser.")
-        conv = Conversation(pc, loaded[d.name], mic[0], make)
+        conv = Conversation(pc, loaded[d.name], mic[0], make, meter)
+        started = time.monotonic()
         for c in early:
             conv.attach(c)
 
@@ -295,7 +341,13 @@ async def offer(req):
                 await end()
 
         async def end():
+            first = not conv.closed
             calls.discard(slot); req.app["live"].discard(conv); await conv.close()
+            if first and meter:
+                try:
+                    await learn_pace(d.name, meter, started, agent_key(s))
+                except Exception:
+                    log.exception("the agent's pace could not be measured")
 
         async def run():
             try:
@@ -331,6 +383,8 @@ async def ice(req):
 
 
 async def cleanup(app):
+    if "measure" in app:
+        app["measure"].cancel()
     for c in list(app["live"]):
         await c.close()
     for j in list(jobs.values()):
@@ -345,10 +399,25 @@ def make_app():
                     web.get("/healthz", lambda r: web.json_response({"ok": True, "calls": len(calls)})),
                     web.get("/api/avatars", listing), web.post("/api/avatars", create), web.get("/api/avatars/{id}", one),
                     web.delete("/api/avatars/{id}", remove), web.get("/api/avatars/{id}/poster", poster),
+                    web.get("/api/avatars/{id}/voice", voice),
                     web.get("/api/settings", get_settings), web.put("/api/settings", put_settings),
                     web.post("/api/test-audio", test_audio), web.post("/api/offer", offer), web.get("/web-ice", ice)])
+    app.on_startup.append(measure_existing)
     app.on_cleanup.append(cleanup)
     return app
+
+
+async def measure_existing(app):
+    """Avatars made before speech pace was measured get it now, so Dograh's first request is quick."""
+    async def go():
+        root = DATA / "avatars"
+        for d in sorted(root.iterdir()) if root.exists() else []:
+            if d.is_dir() and not (d / "speech.json").exists() and describe(d)["state"] == "ready":
+                try:
+                    log.info("speech pace of avatar %s: %s", d.name, await asyncio.to_thread(rate.person, d))
+                except Exception:
+                    log.exception("speech pace of avatar %s could not be measured", d.name)
+    app["measure"] = asyncio.create_task(go())
 
 
 def main():

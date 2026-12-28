@@ -167,8 +167,8 @@ class Listener:
 class Conversation:
     """pc: connection to the visitor's browser. make_agent(on_track, on_event) -> an object with start(mic)/close(); None repeats the visitor's own voice."""
 
-    def __init__(self, pc, avatar, mic, make_agent):
-        self.pc, self.relay = pc, MediaRelay()
+    def __init__(self, pc, avatar, mic, make_agent, meter=None):
+        self.pc, self.relay, self.meter = pc, MediaRelay(), meter
         self.pool = ThreadPoolExecutor(1)       # one thread each: pictures stay in order
         self.tl = Timeline(); self.voice, self.face = VoiceTrack(self.tl), FaceTrack(self.tl, avatar, self.pool)
         self.mic, self.tasks, self.channel, self.closed, self.waiting = mic, [], None, False, []
@@ -198,7 +198,10 @@ class Conversation:
                 self._nod(1.0)
 
     def on_track(self, track):
-        self.tasks.append(asyncio.ensure_future(self._pump(track, self.tl.push)))
+        sink = self.tl.push
+        if self.meter:                                   # the agent's voice is also measured, to match its pace next time
+            sink = lambda x: (self.tl.push(x), self.meter.add(x))
+        self.tasks.append(asyncio.ensure_future(self._pump(track, sink)))
 
     async def _pump(self, track, sink):
         rs = av.AudioResampler(format="s16", layout="mono", rate=RATE)

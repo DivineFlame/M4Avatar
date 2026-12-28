@@ -43,7 +43,7 @@ function card(a){const b=el('div'),im=a.state==='ready'?el('img',{src:`api/avata
  if(a.state==='working')b.append(el('progress',{max:1,value:a.progress}),el('p',{className:'small soft',textContent:a.step+'. A 4 minute video takes a few minutes.'}))
  if(a.state==='failed')b.append(el('p',{className:'error',textContent:a.error}))
  if(a.state==='ready'){const r=a.report
-  b.append(el('p',{className:'small soft',textContent:`${Math.round(r.speech_seconds)} seconds of speech, ${r.nods} filmed ${r.nods===1?'nod':'nods'}, ${r.mouth_pictures} mouth pictures`}))
+  b.append(el('p',{className:'small soft',textContent:`${Math.round(r.speech_seconds)} seconds of speech, ${r.nods} filmed ${r.nods===1?'nod':'nods'}, ${r.mouth_pictures} mouth pictures`+(r.speech_rate?`, speaks ${r.speech_rate} syllables a second (the voice agent follows this pace)`:'')}))
   if(r.notes.length)b.append(el('ul',{className:'notes small'},...r.notes.map(n=>el('li',{textContent:n}))))}
  const row=el('div',{className:'row'})
  if(a.state==='ready')row.append(el('a',{className:'button go',href:`live/${a.id}`,textContent:'Talk to avatar'}),el('a',{className:'button',href:`live/${a.id}?mode=audio`,textContent:'Test with recording'}),el('a',{className:'button',href:`live/${a.id}?mode=echo`,textContent:'Repeat my voice'}))

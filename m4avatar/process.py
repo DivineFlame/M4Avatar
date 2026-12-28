@@ -14,7 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import geometry as G, lipsync, media
+from . import geometry as G, lipsync, media, rate
 from .media import FPS
 
 MODEL = Path(__file__).parent / "models" / "face_landmarker.task"
@@ -200,6 +200,8 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     closed = np.median(Y[shut_pool], 0)
 
     progress(.6, "Learning how this mouth moves with sound")
+    pace = rate.measure(wave) or {}                    # how fast this person speaks; the voice agent follows it
+    (out / "speech.json").write_text(json.dumps(pace))
     ids = np.flatnonzero(ok & (_close_gaps(speaking, 25)))
     weights, score = lipsync.train(wave, voiced, ids, Y[ids])
     np.savez(out / "lipsync.npz", **weights)
@@ -279,7 +281,7 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     meta = dict(version=1, name=name, width=size[0], height=size[1], crop=[int(cw), int(ch)], face=fw, subnasal=subnasal,
                 clips=[k for k, *_ in clips], idle_closed=idle_ok,
                 report=dict(seconds=round(n / FPS, 1), speech_seconds=round(float(speaking.sum()) / FPS, 1), nods=len(nods),
-                            mouth_pictures=len(bank), lip_match=round(score, 2), notes=notes))
+                            mouth_pictures=len(bank), lip_match=round(score, 2), speech_rate=pace.get("rate"), notes=notes))
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     progress(1, "Ready")
     return meta
