@@ -58,8 +58,9 @@ def add_inside_route(sdp):
 class DograhCall:
     """One conversation. Sends `mic` to the agent; gives the agent's audio track to on_track."""
 
-    def __init__(self, api, token, origin, on_track, on_event, same_host=False):
+    def __init__(self, api, token, origin, on_track, on_event, same_host=False, context=None):
         self.api, self.token, self.origin, self.same_host = api.rstrip("/") + "/api/v1", token, origin, same_host
+        self.context = {"channel": "avatar", **(context or {})}
         self.on_track, self.on_event = on_track, on_event
         self.http = self.ws = self.pc = self.reader = None
         self.ended = False
@@ -77,7 +78,7 @@ class DograhCall:
     async def start(self, mic):
         self.http = aiohttp.ClientSession(headers={"Origin": self.origin}, timeout=aiohttp.ClientTimeout(total=20), trust_env=True)
         cfg = await self._json("GET", f"/public/embed/config/{self.token}")
-        init = await self._json("POST", "/public/embed/init", json={"token": self.token, "context_variables": {"channel": "avatar"}})
+        init = await self._json("POST", "/public/embed/init", json={"token": self.token, "context_variables": self.context})
         if init.get("widget_type", "voice") != "voice":
             raise DograhError("This Dograh embed is set to Chat. Change its Widget Type to Voice.")
         session, relay = init["session_token"], bool(cfg.get("force_turn_relay"))

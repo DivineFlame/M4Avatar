@@ -112,3 +112,65 @@ def test_head_and_chest_frame(monkeypatch):
     assert x0 >= 0 and x0 + w <= 480 and w % 2 == h % 2 == 0 and abs(w / h - .8) < .02
     monkeypatch.setattr(engine, "FRAME", "full")
     assert engine._box(nose, eye, (480, 864)) == (0, 0, 480, 864)
+
+
+def _syllables(per_second, n=120, sr=16000, seed=4):
+    """Voiced bursts like syllables, in phrases of 8 with pauses between: n syllables at per_second while talking."""
+    rng = np.random.default_rng(seed); out = []; t = np.arange(int(sr / per_second)) / sr
+    for i in range(n):
+        f0 = 120 + 30 * rng.random()
+        tone = sum(np.sin(2 * np.pi * f0 * k * t) / k for k in range(1, 12))
+        out.append((tone * np.sin(np.pi * t * per_second) ** 2 * (.25 + .1 * rng.random())).astype(np.float32))
+        if i % 8 == 7:
+            out.append(np.zeros(int(.6 * sr), np.float32))
+    x = np.concatenate(out)
+    return x + rng.normal(0, .002, len(x)).astype(np.float32)
+
+
+def test_speech_pace_is_counted():
+    from m4avatar import rate
+    for per_second in (3.5, 5.0, 6.5):
+        m = rate.measure(_syllables(per_second))
+        assert abs(m["syllables"] - 120) <= 6 and abs(m["rate"] / per_second - 1) < .12, (per_second, m)
+    assert rate.measure(np.zeros(16000 * 5, np.float32)) is None
+
+
+def test_agent_speed_follows_the_person(tmp_path):
+    from m4avatar import rate
+    v = rate.Voice(tmp_path / "voice.json"); person = 5.0
+    true = lambda speed: 4.0 * speed ** .9                     # this agent talks 4 syllables a second at speed 1
+    assert v.speed("a", person) == 1.0                          # nothing learned yet
+    assert not v.learn("a", dict(rate=4.0, talking=3.0), 1.0)   # too little speech to learn from
+    speed = 1.0
+    for _ in range(4):                                          # calls one after another
+        assert v.learn("a", dict(rate=true(speed), talking=40.0), speed)
+        speed = rate.Voice(tmp_path / "voice.json").speed("a", person)
+    assert abs(true(speed) / person - 1) < .03
+    assert v.speed("b", person) == 1.0                          # another agent starts fresh
+    v.data["a"]["rate"] = 1.0
+    assert v.speed("a", person) == rate.HIGH and v.speed("a", .1) == rate.LOW
+
+
+def test_dograh_gets_the_voice_speed(monkeypatch, tmp_path):
+    import asyncio, json
+    from aiohttp.test_utils import TestClient, TestServer
+    from m4avatar import server
+    monkeypatch.setattr(server, "DATA", tmp_path); monkeypatch.setattr(server, "PASSWORD", "secret")
+    d = tmp_path / "avatars" / "0123456789ab"; d.mkdir(parents=True)
+    (d / "status.json").write_text(json.dumps({"state": "ready", "report": {"notes": []}}))
+    (d / "speech.json").write_text(json.dumps({"rate": 4.8, "syllables": 900, "talking": 187.5}))
+    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://x", "dograh_token": "emb_test"}))
+    key = server.agent_key(server.settings())
+    (tmp_path / "agent-voice.json").write_text(json.dumps({key: {"rate": 4.0, "calls": 2}}))
+
+    async def go():
+        async with TestClient(TestServer(server.make_app())) as c:
+            r = await c.get("/api/avatars/0123456789ab/voice")             # Dograh sends no password
+            assert r.status == 200
+            assert (await r.json())["model_overrides"] == {"tts": {"settings": {"speed": 1.2}}}
+            assert server.asked["0123456789ab"][0] == 1.2
+            assert (await (await c.get("/api/avatars/0123456789ab")).json())["report"]["speech_rate"] == 4.8
+            (d / "speech.json").write_text("{}")
+            assert await (await c.get("/api/avatars/0123456789ab/voice")).json() == {}   # unknown pace: no change
+            assert (await c.get("/api/avatars/000000000000/voice")).status == 404
+    asyncio.run(go())

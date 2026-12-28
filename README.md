@@ -45,6 +45,19 @@ If parts are missing the app still works. It says what was missing and what it d
 - **Live picture** (`engine.py`): plays the filmed clips as the moving head. For each frame it picks the real mouth picture closest to the shape the voice needs, bends it to fit, and blends it in.
 - **Live call** (`live.py`, `dograh.py`): the visitor's browser connects to this app by WebRTC. This app joins the Dograh agent as a website visitor would, also by WebRTC. The voice is held for about a quarter of a second so the lips can be drawn in time.
 - **Nods**: when the visitor pauses or finishes speaking, and now and then as the agent starts a phrase.
+- **Speaking pace** (`rate.py`): processing measures how fast the person speaks, in syllables per second while talking (pauses left out). The voice agent is then asked to talk at that pace. Each call measures how fast the agent actually spoke, so the next call's speed is closer; one call is usually enough. This needs one setting in Dograh, below.
+
+## Make the voice agent follow the person's pace
+
+In Dograh, open the agent, then its **Start Call** node, **Advanced Settings**:
+
+| Field | Value |
+|---|---|
+| **Pre-Call Data Fetch** | **Always** |
+| **HTTP Method** | **GET** |
+| **Endpoint URL** | `http://avatar:8090/api/avatars/{{avatar_id}}/voice` (when Dograh runs on the same server, as `deploy/aws` sets it up). Otherwise this app's own address, for example `https://your-server/avatar/api/avatars/{{avatar_id}}/voice` |
+
+Save and publish. At the start of each call Dograh then sets the voice speed (between 0.7 and 1.5). Calls from anywhere other than this app have no `avatar_id`, so Dograh skips the request and uses the agent's own setting. The studio shows each avatar's pace, and the app's log shows the speed given and the agent's measured pace after each call. Voices without a speed setting (some Deepgram voices) ignore it.
 
 ## Settings (environment variables)
 
