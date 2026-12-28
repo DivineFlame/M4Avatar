@@ -9,7 +9,9 @@ if(mode==='audio')$('say').textContent='The avatar will speak your recording.';i
 function say(t,bad){$('say').textContent=t;$('say').className=bad?'error':''}
 function ui(live){$('start').hidden=live;$('end').hidden=$('mute').hidden=!live}
 function stop(t,bad){if(over)return;over=true;mic?.getTracks().forEach(x=>x.stop());pc?.close();$('v').classList.remove('on');$('v').srcObject=null;$('cap').hidden=true;$('mute').textContent='Mute';ui(false);$('start').textContent='Start again';say(t,bad)}
-function caption(t,mine){clearTimeout(capT);$('cap').textContent=(mine?'You: ':'')+t;$('cap').hidden=false;capT=setTimeout(()=>$('cap').hidden=true,6000)}
+function caption(t,mine){clearTimeout(capT);const n=innerWidth<=600?90:180   // only the newest words, so it stays two lines
+ if(t.length>n)t='…'+t.slice(t.length-n).replace(/^\S*\s/,'')
+ $('cap').textContent=(mine?'You: ':'')+t;$('cap').hidden=false;capT=setTimeout(()=>$('cap').hidden=true,6000)}
 $('start').onclick=async()=>{over=false;ui(true);say('Connecting')
  try{
   if(!navigator.mediaDevices)throw Error('The microphone needs a secure address. Open this page on https:// or on localhost.')
