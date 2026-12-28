@@ -24,7 +24,7 @@ $('start').onclick=async()=>{over=false;ui(true);say('Connecting')
   const ch=p.createDataChannel('events')
   ch.onmessage=e=>{const m=JSON.parse(e.data);if(m.type==='connected')say(mode==='audio'?'Playing your recording':'Listening');if(m.type==='agent_text')caption(m.detail);if(m.type==='visitor_text')caption(m.detail,1);if(m.type==='error')stop(m.detail,1);if(m.type==='ended')stop('The conversation has ended.')}
   await p.setLocalDescription(await p.createOffer())
-  await new Promise(r=>{if(p.iceGatheringState==='complete')return r();p.addEventListener('icegatheringstatechange',()=>p.iceGatheringState==='complete'&&r());setTimeout(r,2500)})
+  await new Promise(r=>{if(p.iceGatheringState==='complete')return r();p.addEventListener('icegatheringstatechange',()=>p.iceGatheringState==='complete'&&r());setTimeout(r,2500);p.addEventListener('icecandidate',e=>{if(e.candidate&&/ typ relay /.test(e.candidate.candidate))setTimeout(r,100)})}) // send once a relay route exists; waiting for every route cost each visitor ~2.5 s
   const r=await fetch(base+'api/offer',{method:'POST',body:JSON.stringify({avatar:id,mode,sdp:p.localDescription.sdp})}),j=await r.json().catch(()=>({}))
   if(!r.ok)throw Error(j.error||'The avatar could not start. Please try again.')
   if(over)return p.close();await p.setRemoteDescription(j)
