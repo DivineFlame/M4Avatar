@@ -16,6 +16,7 @@ import aiohttp
 from aiohttp import web
 from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 
+from . import engine
 from .dograh import DograhCall, DograhError, parse_embed
 from .engine import Avatar
 from .live import Conversation, Recording
@@ -165,8 +166,13 @@ async def one(req):
 
 
 async def poster(req):
-    p = folder(req.match_info["id"]) / "poster.jpg"
-    return web.FileResponse(p) if p.exists() else web.Response(status=404)
+    d = folder(req.match_info["id"]); p = d / "poster.jpg"
+    if not p.exists():
+        return web.Response(status=404)
+    if describe(d)["state"] != "ready":
+        return web.FileResponse(p)
+    # the same head-and-chest frame as the live picture, so nothing jumps when the video starts
+    return web.Response(body=await asyncio.to_thread(engine.poster, d), content_type="image/jpeg")
 
 
 async def remove(req):

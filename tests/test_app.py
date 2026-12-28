@@ -86,3 +86,29 @@ def test_visitor_page_has_the_same_talk_page():
     from pathlib import Path
     root = Path(__file__).parents[1]
     assert (root / "m4avatar/web/live.js").read_bytes() == (root / "visitor-page/src/live.js").read_bytes()
+
+
+def test_shaky_camera_is_measured_on_the_background():
+    import cv2
+    from m4avatar import engine
+    rng = np.random.default_rng(3); W, H = 320, 480
+    wall = cv2.GaussianBlur(rng.uniform(0, 255, (H + 40, W + 40)).astype(np.float32), (0, 0), 2)
+    shake = rng.normal(0, 1.5, (60, 2)); shake -= np.median(shake, 0)
+    base, off = b"", [0]
+    for i, (dx, dy) in enumerate(shake):
+        f = cv2.warpAffine(wall, np.float32([[1, 0, dx - 20], [0, 1, dy - 20]]), (W, H), flags=cv2.INTER_CUBIC)
+        cv2.circle(f, (160 + i % 7, 300), 90, 30, -1)            # the person moves on their own
+        j = cv2.imencode(".jpg", np.dstack([f] * 3).clip(0, 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
+        base += j; off.append(len(base))
+    moved = engine._camera(base, np.array(off), (slice(0, 150), slice(0, W)), (W, H))
+    assert np.abs(moved - shake).max() < .35
+
+
+def test_head_and_chest_frame(monkeypatch):
+    from m4avatar import engine
+    nose = np.array([[240.0, 390.0], [244, 392], [236, 388]]); eye = np.full(3, 110.0)
+    x0, y0, w, h = engine._box(nose, eye, (480, 864))
+    assert y0 < 390 - 1.6 * 110 and y0 + h > 390 + 2.5 * 110 and y0 + h < 864 - 80   # crown and chest in, waist out
+    assert x0 >= 0 and x0 + w <= 480 and w % 2 == h % 2 == 0 and abs(w / h - .8) < .02
+    monkeypatch.setattr(engine, "FRAME", "full")
+    assert engine._box(nose, eye, (480, 864)) == (0, 0, 480, 864)

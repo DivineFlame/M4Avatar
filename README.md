@@ -56,6 +56,8 @@ If parts are missing the app still works. It says what was missing and what it d
 | `M4_DATA` | `data` | Where videos, avatars and settings are kept |
 | `M4_MAX_CALLS` | `2` | Conversations at once. One 720p call used about 0.85 of a CPU core. |
 | `M4_MAX_SIDE` | `1280` | Longest side of the avatar picture, in pixels |
+| `M4_FRAME` | `chest` | `chest` shows only head and chest, in a fixed 4:5 frame. `full` shows the whole filmed picture. |
+| `M4_STEADY` | `1` | Holds a hand-held camera still, measured on the background. `0` turns it off. |
 | `M4_ICE_SERVERS` | Google STUN | JSON list of STUN/TURN servers for visitors |
 | `DOGRAH_URL`, `DOGRAH_EMBED_TOKEN`, `DOGRAH_ORIGIN` | none | Same as the form on the page |
 
