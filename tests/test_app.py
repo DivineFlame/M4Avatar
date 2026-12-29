@@ -159,8 +159,9 @@ def test_dograh_gets_the_voice_speed(monkeypatch, tmp_path):
     d = tmp_path / "avatars" / "0123456789ab"; d.mkdir(parents=True)
     (d / "status.json").write_text(json.dumps({"state": "ready", "report": {"notes": []}}))
     (d / "speech.json").write_text(json.dumps({"rate": 4.8, "syllables": 900, "talking": 187.5}))
-    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://x", "dograh_token": "emb_test"}))
-    key = server.agent_key(server.settings())
+    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://x", "agents_split": True}))
+    (d / "agent.json").write_text(json.dumps({"dograh_token": "emb_test"}))
+    key = server.agent_key(server.settings_for(d))
     (tmp_path / "agent-voice.json").write_text(json.dumps({key: {"rate": 4.0, "calls": 2}}))
 
     async def go():
@@ -198,17 +199,19 @@ def test_frame_stays_inside_the_picture(monkeypatch):
     assert y0 >= 18 and y0 + h <= 702 and x0 >= 2 and x0 + w <= 1278
 
 
-def test_each_avatar_can_have_its_own_dograh_agent(monkeypatch, tmp_path):
+def test_each_avatar_has_its_own_dograh_agent(monkeypatch, tmp_path):
     import asyncio, base64, json
     from aiohttp.test_utils import TestClient, TestServer
     from m4avatar import server
     monkeypatch.setattr(server, "DATA", tmp_path); monkeypatch.setattr(server, "PASSWORD", "secret")
-    monkeypatch.setattr(server, "INSIDE", "")
-    for aid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):
+    monkeypatch.setattr(server, "INSIDE", ""); monkeypatch.delenv("DOGRAH_EMBED_TOKEN", raising=False)
+    ids = ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc")
+    for k, aid in enumerate(ids):
         d = tmp_path / "avatars" / aid; d.mkdir(parents=True)
         (d / "status.json").write_text(json.dumps({"state": "ready", "report": {"notes": []}}))
-        (d / "speech.json").write_text(json.dumps({"rate": 5.0, "syllables": 900, "talking": 180}))
-    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://dograh", "dograh_token": "emb_default"}))
+        (d / "info.json").write_text(json.dumps({"name": "ABC"[k], "created": k}))
+    # before: one code shared by all avatars
+    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://dograh", "dograh_token": "emb_shared"}))
     checked = []
 
     async def check(req, s):
@@ -216,33 +219,38 @@ def test_each_avatar_can_have_its_own_dograh_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "check_dograh", check)
     auth = {"Authorization": "Basic " + base64.b64encode(b"m4:secret").decode()}
     snippet = '<script src="http://dograh:3010/embed/dograh-widget.js?token=emb_sales123&apiEndpoint=http://dograh:8000"></script>'
+    A, B, C = (tmp_path / "avatars" / aid for aid in ids)
 
     async def go():
         async with TestClient(TestServer(server.make_app())) as c:
+            # on start every avatar keeps the agent it used, now as its own copy, and the shared code is gone
+            assert [server.settings_for(x)["dograh_token"] for x in (A, B, C)] == ["emb_shared"] * 3
+            assert "emb_shared" not in (tmp_path / "settings.json").read_text()
+            listed = {a["name"]: a["agent"] for a in await (await c.get("/api/avatars", headers=auth)).json()}
+            assert sorted(listed["A"]["shared_with"]) == ["B", "C"]                           # the studio warns
             put = lambda aid, body, h=auth: c.put(f"/api/avatars/{aid}/agent", headers=h, data=json.dumps(body))
-            assert (await put("aaaaaaaaaaaa", {"embed": snippet}, {})).status == 401        # studio password needed
-            r = await put("aaaaaaaaaaaa", {"embed": snippet, "label": "Sales"})
+            assert (await put(ids[0], {"embed": snippet}, {})).status == 401                 # studio password needed
+            r = await put(ids[0], {"embed": snippet, "label": "Sales"})
             assert r.status == 200 and (await r.json())["agent"] == {"own": True, "label": "Sales"}
             assert checked == ["emb_sales123"]
-            assert (await put("bbbbbbbbbbbb", {"embed": ""})).status == 400                 # nothing pasted: not the default
-            public = await (await c.get("/api/avatars/aaaaaaaaaaaa")).text()
+            listed = {a["name"]: a["agent"] for a in await (await c.get("/api/avatars", headers=auth)).json()}
+            assert listed["A"]["shared_with"] == [] and listed["B"]["shared_with"] == ["C"]
+            public = await (await c.get(f"/api/avatars/{ids[0]}")).text()
             assert "emb_sales123" not in public and "Sales" in public
-            assert (await (await c.get("/api/avatars/bbbbbbbbbbbb")).json())["agent"]["own"] is False
-    asyncio.run(go())
-    a, b = tmp_path / "avatars" / "aaaaaaaaaaaa", tmp_path / "avatars" / "bbbbbbbbbbbb"
-    assert server.settings_for(a)["dograh_token"] == "emb_sales123" and server.settings_for(a)["dograh_url"] == "http://dograh:8000"
-    assert server.settings_for(b)["dograh_token"] == "emb_default"
-    assert server.agent_key(server.settings_for(a)) != server.agent_key(server.settings_for(b))   # paces learned apart
-    monkeypatch.setattr(server, "INSIDE", "http://api:8000")                                     # Dograh on this server
-    assert server.settings_for(a)["dograh_url"] == "http://api:8000"
-
-    async def back():
-        async with TestClient(TestServer(server.make_app())) as c:
-            r = await c.put("/api/avatars/aaaaaaaaaaaa/agent", headers=auth, data='{"default": true}')
+            r = await put(ids[0], {"label": "Sales team"})                                    # rename only
+            assert (await r.json())["agent"]["label"] == "Sales team" and checked == ["emb_sales123"]
+            r = await put(ids[2], {"remove": True})
             assert (await r.json())["agent"]["own"] is False
-    asyncio.run(back())
-    assert server.settings_for(a)["dograh_token"] == "emb_default"
-
+            assert (await c.put("/api/settings", headers=auth, data=json.dumps({"embed": snippet}))).status == 400
+    asyncio.run(go())
+    assert server.settings_for(A)["dograh_url"] == "http://dograh:8000"
+    assert server.settings_for(B)["dograh_token"] == "emb_shared"           # changing A did not change B
+    assert server.settings_for(C)["dograh_token"] == ""                     # nothing shared to fall back to
+    assert server.agent_key(server.settings_for(A)) != server.agent_key(server.settings_for(B))
+    server.split_shared_agent()                                             # runs once only
+    assert server.settings_for(C)["dograh_token"] == ""
+    monkeypatch.setattr(server, "INSIDE", "http://api:8000")
+    assert server.settings_for(A)["dograh_url"] == "http://api:8000"
 
 def test_looped_clip_is_found():
     from m4avatar import lipsync

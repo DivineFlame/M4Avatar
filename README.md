@@ -21,8 +21,7 @@ Turns a 3 to 4 minute video of a person into a live avatar. Visitors talk to it 
 The first start downloads the needed packages. Then open http://localhost:8090 in Chrome or Edge.
 
 1. **Add a video.** Processing took about 1 minute for a 2 min 43 s video on a 4-core computer. No GPU is needed.
-2. **Connect Dograh.** In Dograh, open the agent, then Settings, Add to Website, Configure Widget. Choose **Voice**, save, copy the code and paste it into the app. Dograh itself needs no changes. Its cloud and self-hosted versions use the same connection.
-   This is the default agent. To give one avatar a different agent, open **Voice agent** on that avatar in the studio and paste that agent's code. Each avatar keeps its own public link.
+2. **Connect Dograh.** In Dograh, open the agent, then Settings, Add to Website, Configure Widget. Choose **Voice**, save, copy the code and paste it when you add the video, or later under **Voice agent** on the avatar. Each avatar has its own agent. Dograh itself needs no changes. Its cloud and self-hosted versions use the same connection.
 3. **Talk to avatar.**
 
 "Test with recording" and "Repeat my voice" work without Dograh.
@@ -50,7 +49,9 @@ If parts are missing the app still works. It says what was missing and what it d
 
 ## Several avatars, several agents
 
-Every avatar uses the default agent unless it has one of its own (studio, the avatar's **Voice agent**). The embed token is checked with Dograh before it is saved, kept in the avatar's folder (`agent.json`), and never shown on the public page. **Use the default agent** removes it again. The pace each agent speaks at is learned separately.
+Each avatar has its own Dograh agent: paste the agent's embed code when adding the video, or under the avatar's **Voice agent** in the studio. Avatars never fall back to another avatar's agent; one without a code says so instead of answering with someone else's agent. The code is checked with Dograh before it is saved, kept in the avatar's folder (`agent.json`), and never shown on the public page. The studio warns when two avatars use the same agent. The pace each agent speaks at is learned separately.
+
+Updating from a version with one shared code: on its first start each existing avatar gets a copy of that code as its own, so nothing stops working. Then change each avatar's code as needed.
 
 ## Make the voice agent follow the person's pace
 
