@@ -31,13 +31,16 @@ def _landmarks(path, max_side, total, progress):
     opts = vision.FaceLandmarkerOptions(
         base_options=BaseOptions(model_asset_buffer=MODEL.read_bytes()),
         running_mode=vision.RunningMode.VIDEO, output_facial_transformation_matrixes=True)
-    L, R, ok, act, sharp, bars, prev, size = [], [], [], [], [], [], None, None
+    L, R, ok, act, sharp, bars, pan, prev, size = [], [], [], [], [], [], [], None, None
     with vision.FaceLandmarker.create_from_options(opts) as det:
         for i, f in enumerate(media.frames(path, max_side)):
             size = f.shape[1], f.shape[0]
             r = det.detect_for_video(mp.Image(mp.ImageFormat.SRGB, cv2.cvtColor(f, cv2.COLOR_BGR2RGB)), i * 1000 // FPS)
             small = cv2.cvtColor(cv2.resize(f, (160, 160 * size[1] // size[0]), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
-            act.append(0.0 if prev is None else float(cv2.absdiff(small, prev).mean())); prev = small
+            act.append(0.0 if prev is None else float(cv2.absdiff(small, prev).mean()))
+            # the whole picture sliding (a pan or a cut to a shifted shot), in picture pixels: a plain wall hides it from act
+            pan.append(0.0 if prev is None else float(np.hypot(*cv2.phaseCorrelate(prev.astype(np.float32), small.astype(np.float32))[0])) * size[0] / 160)
+            prev = small
             bars.append(_bars(f))
             if r.face_landmarks:
                 p = np.array([(q.x * size[0], q.y * size[1]) for q in r.face_landmarks[0]])
@@ -51,7 +54,7 @@ def _landmarks(path, max_side, total, progress):
                 progress(.02 + .5 * min(1, i / max(total, 1)), "Finding the face in every frame")
     if not L:
         raise Unusable("No pictures could be read from this file.")
-    return np.array(L), np.array(R), np.array(ok), np.array(act), np.array(sharp), np.array(bars), size
+    return np.array(L), np.array(R), np.array(ok), np.array(act), np.array(sharp), np.array(bars), np.array(pan), size
 
 
 def _bars(f):
@@ -66,7 +69,7 @@ def _bars(f):
     return out                                            # top, bottom, left, right
 
 
-def picture_changes(act, bars, eye, nose, ok, size):
+def picture_changes(act, bars, eye, nose, ok, size, pan=None):
     """Where the film itself jumps, so no clip is made across it.
     -> (cut: a new shot starts at this frame, bad: frames not to use for the moving head, content: x0, y0, x1, y1 without bars)"""
     n = len(act); W, H = size
@@ -77,9 +80,15 @@ def picture_changes(act, bars, eye, nose, ok, size):
         grow = np.abs(np.diff(np.log(e), prepend=np.nan)) > .08          # face suddenly bigger or smaller
         hop = np.hypot(*np.diff(nose, axis=0, prepend=nose[:1]).T) > .35 * np.nan_to_num(e, nan=np.inf)   # or somewhere else
     cut |= (grow | hop) & ok & np.roll(ok, 1)
+    if pan is not None:
+        E = np.nanmedian(e)
+        cut |= pan > .15 * E                                 # the picture jumped sideways at once
     cut[0] = False
     edge = np.median(bars, 0)
     bad = np.abs(bars - edge).max(1) > max(3, .006 * max(W, H))           # bars growing or shrinking: a zoom or fade
+    if pan is not None:                                                    # the camera turning, more than a hand-held wobble
+        moving = _close_gaps(pan > max(3.0, .035 * np.nanmedian(e)), 3)
+        bad |= moving | np.roll(moving, 1) | np.roll(moving, -1)
     for i in np.flatnonzero(cut):
         bad[max(0, i - 2):i + 2] = True
     t, b, l, r = (int(v) + (2 if v > 0 else 0) for v in edge)
@@ -171,11 +180,11 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
         raise Unusable("The video is shorter than 20 seconds. Please use 3 to 4 minutes, with at least 1 minute of speech.")
     if secs > 900:
         raise Unusable("The video is longer than 15 minutes. Please trim it to about 4 minutes.")
-    lm, rot, ok, act, sharp, bars, size = _landmarks(video, max_side, secs * FPS, progress)
+    lm, rot, ok, act, sharp, bars, pan, size = _landmarks(video, max_side, secs * FPS, progress)
     n = len(lm)
     if ok.mean() < .6:
         raise Unusable(f"A face was found in only {ok.mean():.0%} of the video. The person should face the camera, well lit, the whole time.")
-    cut, bad, content = picture_changes(act, bars, np.linalg.norm(lm[:, 33] - lm[:, 263], axis=1), lm[:, 1], ok, size)
+    cut, bad, content = picture_changes(act, bars, np.linalg.norm(lm[:, 33] - lm[:, 263], axis=1), lm[:, 1], ok, size, pan)
     use = ok & ~bad                                       # frames the moving head can be made of
     if use.sum() < .3 * n:
         use = ok
@@ -194,6 +203,9 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     for a, b in _runs(speaking, 1):                   # a cough or click is not speech
         if b - a < 8:
             speaking[a:b] = False
+    # a short clip looped to look long: learn only from the first copy, or the check of the lips is a copy of the training
+    period = lipsync.loop_period(wave)
+    original = np.arange(n) < (int(period * FPS) if period else n)
     if speaking.sum() < 10 * FPS:
         raise Unusable(f"Only {speaking.sum() / FPS:.0f} seconds of speech were found. At least 1 minute is needed for good lip movement.")
 
@@ -242,8 +254,10 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     progress(.6, "Learning how this mouth moves with sound")
     pace = rate.measure(wave) or {}                    # how fast this person speaks; the voice agent follows it
     (out / "speech.json").write_text(json.dumps(pace))
-    ids = np.flatnonzero(ok & (_close_gaps(speaking, 25)))
+    ids = np.flatnonzero(ok & original & (_close_gaps(speaking, 25)))
     weights, score = lipsync.train(wave, voiced, ids, Y[ids])
+    # little real speech: what was learned is a weak guide, so the voice's loudness leads the opening
+    weights["trust"] = np.float32(min(float(weights["trust"]), (speaking & original).sum() / (60 * FPS)))
     np.savez(out / "lipsync.npz", **weights)
 
     # --- base clips ---
@@ -279,7 +293,7 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     # --- mouth library ---
     good = use & (np.abs(pose - pc)[:, :2].max(1) < 14)
     s_thr = np.percentile(sharp[good], 8)
-    cand = np.flatnonzero(good & (sharp >= s_thr) & (speaking | shut_pool))
+    cand = np.flatnonzero(good & original & (sharp >= s_thr) & (speaking | shut_pool))
     feat = np.hstack([Y[:, :4] * [1.0, .8, .6, .5], (pose[:, :2] - pc[:2]) / 9])
     bank = [int(cand[k]) for k in _spread(feat[cand], 700, int(np.argmin(np.linalg.norm(Y[cand] - closed, axis=1))))]
 
@@ -312,21 +326,28 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
         notes.append("No quiet stretch was found, so the avatar listens using a calm speaking clip with the mouth closed. Filming 15 seconds of silent stillness will look better.")
     if not nods:
         notes.append("No filmed head nods were found, so nods are made by gently moving the head. Filming about 6 silent nods will look better.")
-    if speaking.sum() < 60 * FPS:
+    unique_speech = (speaking & original).sum()
+    if unique_speech < 60 * FPS and not period:
         notes.append("There is less than 1 minute of speech. More speech gives better lip movement.")
     if fw < 60:
         notes.append("The face is small in the picture, so the mouth will look soft. Film closer, in 1080p.")
     if score < .45:
-        notes.append("The lips and the sound match weakly in this video. Check that its sound is in sync and has no music.")
+        notes.append("The lips and the sound match weakly in this video, so lip movement is led by the voice's loudness. "
+                     "Check that its sound is in sync and has no music." if not period else
+                     "The lips and the sound match weakly in this video.")
+    if period:
+        notes.insert(0, f"The video is one {period:.0f}-second clip repeated {n / FPS / period:.0f} times, so only {period:.0f} seconds of real "
+                        "speech could be learned from. Lip movement is led by the voice's loudness instead. Film 2 to 3 minutes of real speech "
+                        "for natural lips.")
     shots = int(cut.sum()) + 1
     if shots > 1:
         notes.append(f"The video is {shots} separate shots joined together. Clips were taken from inside each shot, so it plays without jumps, "
                      "but one uncut take gives the avatar more to work with.")
     if ok.mean() < .97:
         notes.append(f"The face was lost in {1 - ok.mean():.0%} of the frames; those were skipped.")
-    meta = dict(version=2, name=name, width=size[0], height=size[1], crop=[int(cw), int(ch)], face=fw, subnasal=subnasal, content=content,
+    meta = dict(version=3, name=name, width=size[0], height=size[1], crop=[int(cw), int(ch)], face=fw, subnasal=subnasal, content=content,
                 clips=[k for k, *_ in clips], idle_closed=idle_ok,
-                report=dict(seconds=round(n / FPS, 1), speech_seconds=round(float(speaking.sum()) / FPS, 1), nods=len(nods),
+                report=dict(seconds=round(n / FPS, 1), speech_seconds=round(float(unique_speech) / FPS, 1), nods=len(nods),
                             mouth_pictures=len(bank), lip_match=round(score, 2), speech_rate=pace.get("rate"), notes=notes))
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     progress(1, "Ready")

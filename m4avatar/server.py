@@ -41,7 +41,7 @@ TURN_HOST, TURN_SECRET = os.environ.get("M4_TURN_HOST", ""), os.environ.get("M4_
 
 calls, loaded, jobs, queue_lock = set(), {}, {}, asyncio.Lock()
 asked = {}
-PROCESSING = 2                               # meta.json version made by the current process.py                                   # avatar -> (voice speed Dograh was given, when)
+PROCESSING = 3                               # meta.json version made by the current process.py                                   # avatar -> (voice speed Dograh was given, when)
 
 
 def fail(msg, status=400):

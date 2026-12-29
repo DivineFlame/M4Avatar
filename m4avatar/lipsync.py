@@ -57,6 +57,26 @@ def normalise(M, voiced):
     return np.maximum(M - mu, -8.0) / 3.0
 
 
+def loop_period(wave):
+    """Seconds after which the sound repeats itself exactly (a clip looped to look longer), or None."""
+    E = mel(wave).mean(1)
+    n = len(E)
+    if n < 600:
+        return None
+    E = (E - E.mean()) / (E.std() + 1e-6)
+    f = np.fft.rfft(np.pad(E, (0, n))); ac = np.fft.irfft(f * np.conj(f))[:n] / n
+    ac = ac / np.maximum(1 - np.arange(n) / n, .05)          # fair to long lags too
+    lo, hi = 300, n // 2                                      # 3 s up to half the video
+    if hi <= lo:
+        return None
+    over = np.flatnonzero(ac[lo:hi] > .9)
+    if not len(over):
+        return None
+    a = lo + over[0]                                          # the shortest repeat: longer ones are multiples of it
+    k = a + int(np.argmax(ac[a:a + 50]))
+    return k / 100
+
+
 def train(wave, voiced, frame_ids, Y, fps=25, seed=0):
     """wave: 16 kHz speech; voiced: mask per 10 ms; Y: mouth values at frame_ids. -> (weights, holdout score)"""
     from sklearn.neural_network import MLPRegressor
@@ -92,6 +112,9 @@ def train(wave, voiced, frame_ids, Y, fps=25, seed=0):
     w |= {f"b{i}": c.astype(np.float32) for i, c in enumerate(m.intercepts_)}
     w |= {"gain": gain.astype(np.float32), "centre": P.mean(0).astype(np.float32)}
     mu = mel(wave)[voiced[:len(mel(wave))]].mean(0) if voiced.any() else np.zeros(MELS)
+    # how far to trust what was learned; the rest of the opening follows the voice's loudness
+    trust = float(np.clip((score - .25) / .4, 0, 1))
+    w |= {"trust": np.float32(trust), "open_hi": np.float32(np.percentile(Y[:, 0], 92)), "open_lo": np.float32(np.percentile(Y[:, 0], 8))}
     return w | {"mu": mu.astype(np.float32)}, score
 
 
@@ -119,4 +142,10 @@ class Predictor:
             if i < 2:
                 z = np.maximum(z, 0)
         y = (z[0] - self.w["centre"]) * self.w["gain"] + self.w["centre"]
+        trust = float(self.w.get("trust", 1.0))
+        if trust < 1:                                   # filmed lips were a weak guide: open and close with each syllable
+            k = BACK + 1                                # this picture's moment (LEAD already counted)
+            o = float(np.clip((db[k - 1:k + 3].mean() - (self.loud - 22)) / 18, 0, 1))
+            lo, hi = float(self.w["open_lo"]), float(self.w["open_hi"])
+            y = y.copy(); y[0] = trust * y[0] + (1 - trust) * (lo + o * (hi - lo))
         return y, float(np.clip((now - thr) / 6, 0, 1))

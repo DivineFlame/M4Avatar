@@ -14,7 +14,7 @@ RBF = np.array(list(range(0, G.NO + G.NI)) + list(range(G.NO + G.NI, G.NO + G.NI
 FADE = 6
 FRAME = os.environ.get("M4_FRAME", "chest")         # chest: show head and chest only; full: the whole filmed picture
 STEADY = os.environ.get("M4_STEADY", "1") != "0"    # hold a hand-held camera still
-VIEW = 2                                            # bump when view() changes, so saved views are worked out again
+VIEW = 3                                            # bump when view() changes, so saved views are worked out again
 
 
 def _faces(base_M, crop, subnasal, fw):
@@ -78,6 +78,12 @@ def _camera(base, base_off, region, size):
         return np.zeros((n, 2))
     for c in range(2):
         moved[~ok, c] = np.interp(np.flatnonzero(~ok), np.flatnonzero(ok), moved[ok, c])
+    # a plain wall gives the odd false match, far from its neighbours: a real camera does not jump and come back
+    near = np.stack([np.median(moved[max(0, i - 7):i + 8], 0) for i in range(n)])
+    wrong = np.hypot(*(moved - near).T) > max(2.0, .004 * max(W, H))
+    if wrong.any() and (~wrong).sum() >= 2:
+        for c in range(2):
+            moved[wrong, c] = np.interp(np.flatnonzero(wrong), np.flatnonzero(~wrong), moved[~wrong, c])
     moved -= np.median(moved, 0)
     return np.clip(moved, -.05 * min(W, H), .05 * min(W, H))
 
