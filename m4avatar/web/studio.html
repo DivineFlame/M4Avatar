@@ -47,6 +47,8 @@ function card(a){const b=el('div'),im=a.state==='ready'?el('img',{src:`api/avata
   if(r.notes.length)b.append(el('ul',{className:'notes small'},...r.notes.map(n=>el('li',{textContent:n}))))}
  const row=el('div',{className:'row'})
  if(a.state==='ready')row.append(el('a',{className:'button go',href:`live/${a.id}`,textContent:'Talk to avatar'}),el('a',{className:'button',href:`live/${a.id}?mode=audio`,textContent:'Test with recording'}),el('a',{className:'button',href:`live/${a.id}?mode=echo`,textContent:'Repeat my voice'}))
+ if(a.outdated)b.append(el('p',{className:'small',textContent:'Made with older processing. Process it again for smoother playback (about 2 minutes, the link stays the same).'}))
+ if(a.state==='ready'||a.state==='failed')row.append(el('button',{className:'plain',textContent:'Process again',onclick:async e=>{e.target.disabled=true;try{await api('POST',`api/avatars/${a.id}/again`)}catch(err){e.target.textContent=err.message}load()}}))
  row.append(el('button',{className:'plain',textContent:'Delete',onclick:async e=>{const x=e.target;if(!x.dataset.sure){x.dataset.sure=1;x.textContent='Delete this avatar and its video?';setTimeout(()=>{delete x.dataset.sure;x.textContent='Delete'},5000);return}
   try{await api('DELETE',`api/avatars/${a.id}`)}catch(err){x.textContent=err.message}load()}}))
  b.append(row);return el('div',{className:'card avatar'},im,b)}

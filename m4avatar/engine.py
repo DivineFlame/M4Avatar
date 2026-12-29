@@ -14,7 +14,7 @@ RBF = np.array(list(range(0, G.NO + G.NI)) + list(range(G.NO + G.NI, G.NO + G.NI
 FADE = 6
 FRAME = os.environ.get("M4_FRAME", "chest")         # chest: show head and chest only; full: the whole filmed picture
 STEADY = os.environ.get("M4_STEADY", "1") != "0"    # hold a hand-held camera still
-VIEW = 1                                            # bump when view() changes, so saved views are worked out again
+VIEW = 2                                            # bump when view() changes, so saved views are worked out again
 
 
 def _faces(base_M, crop, subnasal, fw):
@@ -24,19 +24,26 @@ def _faces(base_M, crop, subnasal, fw):
     return np.array([G.apply(a, c)[0] for a in inv]), np.array([fw * np.hypot(*a[:, 0]) for a in inv])
 
 
-def _box(nose, eye, size):
-    """One fixed frame around head and chest: x0, y0, w, h. It never moves, or it would look like the camera moving."""
+def _box(nose, eye, size, content=None, inset=0):
+    """One fixed frame around head and chest: x0, y0, w, h. It never moves, or it would look like the camera moving.
+    content: the part of the film without black bars; inset: how far the steadied picture moves, so its edge stays hidden."""
     W, H = size
+    cx0, cy0, cx1, cy1 = content or (0, 0, W, H)
+    if content and inset:
+        k = min(int(np.ceil(inset)), (cx1 - cx0) // 10, (cy1 - cy0) // 10)
+        cx0, cy0, cx1, cy1 = cx0 + k, cy0 + k, cx1 - k, cy1 - k
     if FRAME == "full":
-        return 0, 0, W, H
+        if content is None:
+            return 0, 0, W, H
+        return cx0, cy0, (cx1 - cx0) // 2 * 2, (cy1 - cy0) // 2 * 2
     E = float(np.median(eye))
     top = np.percentile(nose[:, 1], 2) - 2.0 * E                 # the crown is about 1.5 eye widths above the nose
     bottom = np.median(nose[:, 1]) + 3.1 * E                     # down to the middle of the chest
     h = bottom - top
     sway = np.ptp(np.percentile(nose[:, 0], [2, 98]))
     w = max(h * .8, sway + 3.6 * E)                              # 4:5, wider only if the head moves a lot sideways
-    w, h = min(w, W), min(h, H)
-    x0 = float(np.clip(np.median(nose[:, 0]) - w / 2, 0, W - w)); y0 = float(np.clip(top, 0, H - h))
+    w, h = min(w, cx1 - cx0), min(h, cy1 - cy0)
+    x0 = float(np.clip(np.median(nose[:, 0]) - w / 2, cx0, cx1 - w)); y0 = float(np.clip(top, cy0, cy1 - h))
     return int(round(x0)), int(round(y0)), int(w) // 2 * 2, int(h) // 2 * 2
 
 
@@ -94,7 +101,9 @@ def view(d, base=None, base_off=None, base_M=None, meta=None):
     shift = np.zeros((len(base_M), 2)); region = _region(nose, eye, size) if STEADY else None
     if region is not None:
         shift = -_camera(base if base is not None else (d / "base.bin").read_bytes(), base_off, region, size)
-    v = dict(version=VIEW, frame=FRAME, steady=STEADY, box=list(_box(nose + shift, eye, size)), shift=np.round(shift, 2).tolist())
+    content = meta.get("content")                       # made by newer processing: without black bars
+    inset = float(np.percentile(np.abs(shift), 99)) if content else 0
+    v = dict(version=VIEW, frame=FRAME, steady=STEADY, box=list(_box(nose + shift, eye, size, content, inset)), shift=np.round(shift, 2).tolist())
     t = p.with_suffix(".tmp"); t.write_text(json.dumps(v)); os.replace(t, p)
     return v
 

@@ -31,13 +31,14 @@ def _landmarks(path, max_side, total, progress):
     opts = vision.FaceLandmarkerOptions(
         base_options=BaseOptions(model_asset_buffer=MODEL.read_bytes()),
         running_mode=vision.RunningMode.VIDEO, output_facial_transformation_matrixes=True)
-    L, R, ok, act, sharp, prev, size = [], [], [], [], [], None, None
+    L, R, ok, act, sharp, bars, prev, size = [], [], [], [], [], [], None, None
     with vision.FaceLandmarker.create_from_options(opts) as det:
         for i, f in enumerate(media.frames(path, max_side)):
             size = f.shape[1], f.shape[0]
             r = det.detect_for_video(mp.Image(mp.ImageFormat.SRGB, cv2.cvtColor(f, cv2.COLOR_BGR2RGB)), i * 1000 // FPS)
             small = cv2.cvtColor(cv2.resize(f, (160, 160 * size[1] // size[0]), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
             act.append(0.0 if prev is None else float(cv2.absdiff(small, prev).mean())); prev = small
+            bars.append(_bars(f))
             if r.face_landmarks:
                 p = np.array([(q.x * size[0], q.y * size[1]) for q in r.face_landmarks[0]])
                 L.append(p); R.append(G.euler(np.array(r.facial_transformation_matrixes[0]))); ok.append(True)
@@ -50,7 +51,40 @@ def _landmarks(path, max_side, total, progress):
                 progress(.02 + .5 * min(1, i / max(total, 1)), "Finding the face in every frame")
     if not L:
         raise Unusable("No pictures could be read from this file.")
-    return np.array(L), np.array(R), np.array(ok), np.array(act), np.array(sharp), size
+    return np.array(L), np.array(R), np.array(ok), np.array(act), np.array(sharp), np.array(bars), size
+
+
+def _bars(f):
+    """Black bars at the top, bottom, left and right of one frame, in pixels: rows or columns with nothing bright in them."""
+    g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+    out = []
+    for line in (cv2.reduce(g, 1, cv2.REDUCE_MAX)[:, 0], cv2.reduce(g, 0, cv2.REDUCE_MAX)[0]):
+        dark = line < 36
+        for side in (dark, dark[::-1]):
+            k = int(np.argmin(side)) if not side.all() else len(side)
+            out.append(k)
+    return out                                            # top, bottom, left, right
+
+
+def picture_changes(act, bars, eye, nose, ok, size):
+    """Where the film itself jumps, so no clip is made across it.
+    -> (cut: a new shot starts at this frame, bad: frames not to use for the moving head, content: x0, y0, x1, y1 without bars)"""
+    n = len(act); W, H = size
+    loc = np.array([np.median(act[max(0, i - 12):i + 13]) for i in range(n)])
+    cut = (act > 5 * loc + 1) & (act > 4)                   # the whole picture changes at once
+    e = np.where(ok, eye, np.nan)
+    with np.errstate(invalid="ignore"):
+        grow = np.abs(np.diff(np.log(e), prepend=np.nan)) > .08          # face suddenly bigger or smaller
+        hop = np.hypot(*np.diff(nose, axis=0, prepend=nose[:1]).T) > .35 * np.nan_to_num(e, nan=np.inf)   # or somewhere else
+    cut |= (grow | hop) & ok & np.roll(ok, 1)
+    cut[0] = False
+    edge = np.median(bars, 0)
+    bad = np.abs(bars - edge).max(1) > max(3, .006 * max(W, H))           # bars growing or shrinking: a zoom or fade
+    for i in np.flatnonzero(cut):
+        bad[max(0, i - 2):i + 2] = True
+    t, b, l, r = (int(v) + (2 if v > 0 else 0) for v in edge)
+    content = [l, t, W - r, H - b] if (W - r - l) > W * .5 and (H - b - t) > H * .5 else [0, 0, W, H]
+    return cut, bad, content
 
 
 def _runs(mask, least):
@@ -137,10 +171,16 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
         raise Unusable("The video is shorter than 20 seconds. Please use 3 to 4 minutes, with at least 1 minute of speech.")
     if secs > 900:
         raise Unusable("The video is longer than 15 minutes. Please trim it to about 4 minutes.")
-    lm, rot, ok, act, sharp, size = _landmarks(video, max_side, secs * FPS, progress)
+    lm, rot, ok, act, sharp, bars, size = _landmarks(video, max_side, secs * FPS, progress)
     n = len(lm)
     if ok.mean() < .6:
         raise Unusable(f"A face was found in only {ok.mean():.0%} of the video. The person should face the camera, well lit, the whole time.")
+    cut, bad, content = picture_changes(act, bars, np.linalg.norm(lm[:, 33] - lm[:, 263], axis=1), lm[:, 1], ok, size)
+    use = ok & ~bad                                       # frames the moving head can be made of
+    if use.sum() < .3 * n:
+        use = ok
+    same = np.r_[False, act[1:] == 0]                     # a frame shown twice to make 25 a second: skipped, or it stutters
+    held = same & ~np.roll(same, 1) & ~np.roll(same, -1)  # (only lone repeats: a still picture is not one)
     progress(.54, "Listening to the speech")
     wave = media.audio(video)
     wave = np.pad(wave, (0, max(0, n * 640 + 1600 - len(wave))))[: n * 640 + 1600]
@@ -159,12 +199,12 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
 
     # --- one shared face coordinate system, at the video's own resolution ---
     width = np.linalg.norm(lm[:, 33] - lm[:, 263], axis=1)
-    ref_i = int(np.flatnonzero(ok)[np.argmin(np.abs(width[ok] - np.median(width[ok])) + np.abs(rot[ok] - np.median(rot[ok], 0)).sum(1))])
+    ref_i = int(np.flatnonzero(use)[np.argmin(np.abs(width[use] - np.median(width[use])) + np.abs(rot[use] - np.median(rot[use], 0)).sum(1))])
     eye = float(width[ref_i]); scale = min(1.0, 150 / eye); fw = eye * scale
     ref = lm[ref_i, G.STABLE] * scale
     M = np.stack([G.similarity(p[G.STABLE], ref) for p in lm])
     pose = G.smooth(rot, 5)
-    for a, b in _runs(ok, 5):
+    for a, b in _runs(ok & ~cut, 5):                   # smoothing never mixes two shots
         M[a:b] = G.smooth(M[a:b], 5)
     shape = np.stack([G.apply(m, p[G.SHAPE]) for m, p in zip(M, lm)])
     lo_xy = np.percentile(shape[ok].min(1), 1, 0) - fw * np.array([.30, .22])
@@ -209,7 +249,7 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
     # --- base clips ---
     progress(.82, "Choosing still, speaking and nodding clips")
     pitch, yaw = pose[:, 0], pose[:, 1]
-    nods = find_nods(pitch, yaw, ok)
+    nods = find_nods(pitch, yaw, use)
     # ordinary swaying while talking is not a nod; and silent nods, if filmed, are all we need
     silent = [q for q in nods if speaking[q[0]:q[1]].mean() < .3]
     nods = silent if len(silent) >= 3 else silent + [q for q in nods if q not in silent and q[2] >= 3.5]
@@ -218,24 +258,26 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
         in_nod[s:e] = True
     speed = np.abs(np.gradient(pose, axis=0)).sum(1) + act * .5
     centred = np.abs(pose - pc).sum(1) * .05
-    calm = ok & ~speaking & ~in_nod
+    calm = use & ~speaking & ~in_nod
     clips = [("idle", a, b) for a, b in _steady_windows(calm, speed + centred, 10 * FPS, 3)]
     if sum(b - a for _, a, b in clips) < 2 * FPS:      # the person talks the whole time
-        clips = [("idle", a, b) for a, b in _steady_windows(ok & ~in_nod, speed * 2 + centred, 5 * FPS, 2)]
+        clips = [("idle", a, b) for a, b in _steady_windows(use & ~in_nod, speed * 2 + centred, 5 * FPS, 2)]
         idle_ok = False
     else:
         idle_ok = True
     if not clips:
         raise Unusable("The face keeps leaving the picture. Please film one steady take with the camera fixed.")
-    clips += [("talk", a, b) for a, b in _steady_windows(ok & speaking & ~in_nod, speed * .3 + centred, 14 * FPS, 3)]
+    # talking clips may hold short pauses: the mouth is drawn anyway, and longer clips turn round less often
+    clips += [("talk", a, b) for a, b in _steady_windows(use & _close_gaps(speaking, 25) & ~in_nod, speed * .3 + centred, 14 * FPS, 3)]
     # quiet nods first, then clear but not extreme ones
     amp = np.median([a for *_, a in nods]) if nods else 0
     nods.sort(key=lambda q: (speaking[q[0]:q[1]].mean() > .3, abs(q[2] - amp)))
     clips += [("nod", s, e) for s, e, _ in nods[:8]]
-    base_ids = np.concatenate([np.arange(a, b) for _, a, b in clips]); starts = np.cumsum([0] + [b - a for _, a, b in clips])
+    parts = [[i for i in range(a, b) if not held[i]] or [a] for _, a, b in clips]
+    base_ids = np.concatenate(parts); starts = np.cumsum([0] + [len(p) for p in parts])
 
     # --- mouth library ---
-    good = ok & (np.abs(pose - pc)[:, :2].max(1) < 14)
+    good = use & (np.abs(pose - pc)[:, :2].max(1) < 14)
     s_thr = np.percentile(sharp[good], 8)
     cand = np.flatnonzero(good & (sharp >= s_thr) & (speaking | shut_pool))
     feat = np.hstack([Y[:, :4] * [1.0, .8, .6, .5], (pose[:, :2] - pc[:2]) / 9])
@@ -276,9 +318,13 @@ def build(video, out, name="Avatar", max_side=1280, progress=lambda p, s: None):
         notes.append("The face is small in the picture, so the mouth will look soft. Film closer, in 1080p.")
     if score < .45:
         notes.append("The lips and the sound match weakly in this video. Check that its sound is in sync and has no music.")
+    shots = int(cut.sum()) + 1
+    if shots > 1:
+        notes.append(f"The video is {shots} separate shots joined together. Clips were taken from inside each shot, so it plays without jumps, "
+                     "but one uncut take gives the avatar more to work with.")
     if ok.mean() < .97:
         notes.append(f"The face was lost in {1 - ok.mean():.0%} of the frames; those were skipped.")
-    meta = dict(version=1, name=name, width=size[0], height=size[1], crop=[int(cw), int(ch)], face=fw, subnasal=subnasal,
+    meta = dict(version=2, name=name, width=size[0], height=size[1], crop=[int(cw), int(ch)], face=fw, subnasal=subnasal, content=content,
                 clips=[k for k, *_ in clips], idle_closed=idle_ok,
                 report=dict(seconds=round(n / FPS, 1), speech_seconds=round(float(speaking.sum()) / FPS, 1), nods=len(nods),
                             mouth_pictures=len(bank), lip_match=round(score, 2), speech_rate=pace.get("rate"), notes=notes))
@@ -305,6 +351,7 @@ def main(video, out, name, max_side="1280"):
         meta = build(video, out, name, int(max_side), lambda p, s: write_status(out, state="working", progress=round(p, 3), step=s))
         try:
             from .engine import view
+            Path(out, "view.json").unlink(missing_ok=True)      # worked out again for the new clips
             view(out)                         # steady camera and framing, ready before the first visitor
         except Exception:
             traceback.print_exc()             # the first call works it out instead

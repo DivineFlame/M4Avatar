@@ -40,7 +40,8 @@ INSIDE = os.environ.get("DOGRAH_INTERNAL_URL", "").rstrip("/")   # a Dograh runn
 TURN_HOST, TURN_SECRET = os.environ.get("M4_TURN_HOST", ""), os.environ.get("M4_TURN_SECRET", "")
 
 calls, loaded, jobs, queue_lock = set(), {}, {}, asyncio.Lock()
-asked = {}                                   # avatar -> (voice speed Dograh was given, when)
+asked = {}
+PROCESSING = 2                               # meta.json version made by the current process.py                                   # avatar -> (voice speed Dograh was given, when)
 
 
 def fail(msg, status=400):
@@ -77,6 +78,11 @@ def describe(d):
     if s.get("report") is not None and "speech_rate" not in s["report"]:      # avatars made before pace was measured
         try:
             s["report"]["speech_rate"] = json.loads((d / "speech.json").read_text()).get("rate")
+        except (FileNotFoundError, ValueError):
+            pass
+    if s.get("state") == "ready":                          # made before the newest processing: it can be redone from the kept video
+        try:
+            s["outdated"] = json.loads((d / "meta.json").read_text(encoding="utf-8")).get("version", 1) < PROCESSING
         except (FileNotFoundError, ValueError):
             pass
     return {"id": d.name, "name": info.get("name", "Avatar"), "created": info.get("created", 0), **s}
@@ -215,6 +221,21 @@ async def learn_pace(aid, meter, started, key):
     heard = await asyncio.to_thread(meter.result)
     if agent_voice().learn(key, heard, speed):
         log.info("agent spoke %s at speed %s; learned for next calls", heard, speed)
+
+
+async def again(req):
+    """Process the kept video again with the newest processing (for avatars made before an improvement)."""
+    d = folder(req.match_info["id"])
+    if d.name in jobs:
+        fail("This avatar is being processed already.", 409)
+    src = next(iter(sorted(d.glob("source.*"))), None)
+    if src is None:
+        fail("The original video of this avatar was not kept, so please add it again.", 409)
+    info = json.loads((d / "info.json").read_text()) if (d / "info.json").exists() else {}
+    loaded.pop(d.name, None)
+    write_status(d, state="working", progress=0, step="Waiting")
+    jobs[d.name] = asyncio.create_task(run_job(d.name, d, src, info.get("name", "Avatar")))
+    return web.json_response(describe(d))
 
 
 async def remove(req):
@@ -399,7 +420,7 @@ def make_app():
                     web.get("/healthz", lambda r: web.json_response({"ok": True, "calls": len(calls)})),
                     web.get("/api/avatars", listing), web.post("/api/avatars", create), web.get("/api/avatars/{id}", one),
                     web.delete("/api/avatars/{id}", remove), web.get("/api/avatars/{id}/poster", poster),
-                    web.get("/api/avatars/{id}/voice", voice),
+                    web.get("/api/avatars/{id}/voice", voice), web.post("/api/avatars/{id}/again", again),
                     web.get("/api/settings", get_settings), web.put("/api/settings", put_settings),
                     web.post("/api/test-audio", test_audio), web.post("/api/offer", offer), web.get("/web-ice", ice)])
     app.on_startup.append(measure_existing)

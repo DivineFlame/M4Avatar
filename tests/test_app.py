@@ -174,3 +174,26 @@ def test_dograh_gets_the_voice_speed(monkeypatch, tmp_path):
             assert await (await c.get("/api/avatars/0123456789ab/voice")).json() == {}   # unknown pace: no change
             assert (await c.get("/api/avatars/000000000000/voice")).status == 404
     asyncio.run(go())
+
+
+def test_cuts_and_black_bars_are_found():
+    from m4avatar import process
+    n = 300; act = np.full(n, .4); act[150] = 20.0                  # a new shot at frame 150
+    bars = np.tile([14, 14, 0, 0], (n, 1)); bars[:40, :2] = 50        # the first 40 frames zoom in from bigger bars
+    eye = np.full(n, 100.0); nose = np.tile([640.0, 300.0], (n, 1)); ok = np.ones(n, bool)
+    eye[220:] = 120                                                  # the face suddenly bigger: another cut, same background
+    cut, bad, content = process.picture_changes(act, bars, eye, nose, ok, (1280, 720))
+    assert sorted(np.flatnonzero(cut)) == [150, 220]
+    assert bad[:40].all() and bad[148:152].all() and not bad[60:140].any()
+    assert content == [0, 16, 1280, 704]
+    f = np.full((72, 128, 3), 120, np.uint8); f[:5] = 10; f[-3:] = 0
+    assert process._bars(f) == [5, 3, 0, 0]
+
+
+def test_frame_stays_inside_the_picture(monkeypatch):
+    from m4avatar import engine
+    monkeypatch.setattr(engine, "FRAME", "chest")
+    nose = np.tile([640.0, 260.0], (50, 1)); eye = np.full(50, 120.0)
+    x0, y0, w, h = engine._box(nose, eye, (1280, 720), [0, 16, 1280, 704], inset=2)
+    assert y0 >= 18 and y0 + h <= 702 and x0 >= 2 and x0 + w <= 1278
+
