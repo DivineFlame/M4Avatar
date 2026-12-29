@@ -68,22 +68,17 @@ def _camera(base, base_off, region, size):
     ys, xs = slice(region[0].start // k, region[0].stop // k), slice(region[1].start // k, region[1].stop // k)
     get = lambda i: cv2.imdecode(np.frombuffer(base, np.uint8, int(base_off[i + 1] - base_off[i]), int(base_off[i])), flag)[ys, xs].astype(np.float32)
     ref = get(n // 2); win = cv2.createHanningWindow(ref.shape[::-1], cv2.CV_32F)
-    moved = np.full((n, 2), np.nan)
+    moved, score = np.zeros((n, 2)), np.zeros(n)
     for i in range(n):
-        (dx, dy), r = cv2.phaseCorrelate(ref, get(i), win)
-        if r > .08:                                              # a clear match; otherwise leave it to the neighbours
-            moved[i] = dx * k, dy * k
-    ok = ~np.isnan(moved[:, 0])
+        (dx, dy), score[i] = cv2.phaseCorrelate(ref, get(i), win)
+        moved[i] = dx * k, dy * k
+    # a clear match only: on a plain wall a weak one is a false shake, so leave it to the neighbours
+    ok = score > max(.08, .45 * np.median(score))
+    moved[~ok] = np.nan
     if ok.sum() < n * .5:
         return np.zeros((n, 2))
     for c in range(2):
         moved[~ok, c] = np.interp(np.flatnonzero(~ok), np.flatnonzero(ok), moved[ok, c])
-    # a plain wall gives the odd false match, far from its neighbours: a real camera does not jump and come back
-    near = np.stack([np.median(moved[max(0, i - 7):i + 8], 0) for i in range(n)])
-    wrong = np.hypot(*(moved - near).T) > max(2.0, .004 * max(W, H))
-    if wrong.any() and (~wrong).sum() >= 2:
-        for c in range(2):
-            moved[wrong, c] = np.interp(np.flatnonzero(wrong), np.flatnonzero(~wrong), moved[~wrong, c])
     moved -= np.median(moved, 0)
     return np.clip(moved, -.05 * min(W, H), .05 * min(W, H))
 
