@@ -14,7 +14,7 @@ RBF = np.array(list(range(0, G.NO + G.NI)) + list(range(G.NO + G.NI, G.NO + G.NI
 FADE = 6
 FRAME = os.environ.get("M4_FRAME", "chest")         # chest: show head and chest only; full: the whole filmed picture
 STEADY = os.environ.get("M4_STEADY", "1") != "0"    # hold a hand-held camera still
-VIEW = 2                                            # bump when view() changes, so saved views are worked out again
+VIEW = 3                                            # bump when view() changes, so saved views are worked out again
 
 
 def _faces(base_M, crop, subnasal, fw):
@@ -68,12 +68,13 @@ def _camera(base, base_off, region, size):
     ys, xs = slice(region[0].start // k, region[0].stop // k), slice(region[1].start // k, region[1].stop // k)
     get = lambda i: cv2.imdecode(np.frombuffer(base, np.uint8, int(base_off[i + 1] - base_off[i]), int(base_off[i])), flag)[ys, xs].astype(np.float32)
     ref = get(n // 2); win = cv2.createHanningWindow(ref.shape[::-1], cv2.CV_32F)
-    moved = np.full((n, 2), np.nan)
+    moved, score = np.zeros((n, 2)), np.zeros(n)
     for i in range(n):
-        (dx, dy), r = cv2.phaseCorrelate(ref, get(i), win)
-        if r > .08:                                              # a clear match; otherwise leave it to the neighbours
-            moved[i] = dx * k, dy * k
-    ok = ~np.isnan(moved[:, 0])
+        (dx, dy), score[i] = cv2.phaseCorrelate(ref, get(i), win)
+        moved[i] = dx * k, dy * k
+    # a clear match only: on a plain wall a weak one is a false shake, so leave it to the neighbours
+    ok = score > max(.08, .45 * np.median(score))
+    moved[~ok] = np.nan
     if ok.sum() < n * .5:
         return np.zeros((n, 2))
     for c in range(2):

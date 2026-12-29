@@ -243,3 +243,38 @@ def test_each_avatar_can_have_its_own_dograh_agent(monkeypatch, tmp_path):
     asyncio.run(back())
     assert server.settings_for(a)["dograh_token"] == "emb_default"
 
+
+def test_looped_clip_is_found():
+    from m4avatar import lipsync
+    rng = np.random.default_rng(5); sr = 16000
+    env = np.repeat(rng.random(700) ** 2, 160)                       # 7 s of syllable-like loudness
+    clip = (rng.normal(0, 1, len(env)) * env * .3).astype(np.float32)
+    assert abs(lipsync.loop_period(np.tile(clip, 6)) - 7.0) < .05
+    assert lipsync.loop_period(np.concatenate([clip, (rng.normal(0, 1, 5 * len(env)) * np.tile(env[::-1], 5) * .3).astype(np.float32)])) is None
+
+
+def test_mouth_follows_loudness_when_lips_were_a_weak_guide():
+    from m4avatar import lipsync
+    w = {"W0": np.zeros((600, 4), np.float32), "b0": np.zeros(4, np.float32), "W1": np.zeros((4, 4), np.float32),
+         "b1": np.zeros(4, np.float32), "W2": np.zeros((4, 3), np.float32), "b2": np.zeros(3, np.float32),
+         "gain": np.ones(3, np.float32), "centre": np.zeros(3, np.float32), "mu": np.zeros(40, np.float32),
+         "open_lo": np.float32(-1), "open_hi": np.float32(2)}
+    n = lipsync.BEFORE + lipsync.LOOKAHEAD; t = np.arange(n) / 16000
+    loud = (np.sin(2 * np.pi * 150 * t) * .3).astype(np.float32)
+    for trust, expect in ((1.0, (0, 0)), (0.0, (-1, 2))):
+        p = lipsync.Predictor(w | {"trust": np.float32(trust)})
+        for _ in range(60):
+            p(loud)                                                      # learns this voice's loudness
+        quiet_y, _ = p(loud * .01); loud_y, gate = p(loud)
+        assert gate > .9
+        assert abs(quiet_y[0] - expect[0]) < .4 and abs(loud_y[0] - expect[1]) < .6, (trust, quiet_y[0], loud_y[0])
+
+
+def test_camera_pan_is_not_used():
+    from m4avatar import process
+    n = 300; act = np.full(n, .4); bars = np.tile([0, 0, 0, 0], (n, 1)); eye = np.full(n, 90.0)
+    nose = np.tile([400.0, 200.0], (n, 1)); ok = np.ones(n, bool); pan = np.full(n, .5)
+    pan[100] = 23; pan[101:107] = 6                                       # jump, then the camera slides
+    cut, bad, _ = process.picture_changes(act, bars, eye, nose, ok, (854, 480), pan)
+    assert cut[100] and bad[99:108].all() and not bad[20:90].any() and not bad[120:].any()
+
