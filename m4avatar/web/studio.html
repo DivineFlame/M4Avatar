@@ -15,7 +15,8 @@
 <div id="upstate" hidden><progress id="upbar" max="1"></progress><p class="small soft" id="uptext"></p></div>
 <p class="error" id="uperr" role="alert"></p></form></section>
 
-<section class="card"><h2>Voice agent</h2><p id="dstate" class="small"></p>
+<section class="card"><h2>Default voice agent</h2><p id="dstate" class="small"></p>
+<p class="soft small">Used by every avatar that has no agent of its own. To give one avatar a different agent, use Voice agent on that avatar.</p>
 <form id="dg">
 <label for="embed">Dograh embed code</label>
 <p class="soft small">In Dograh, open the agent, then Settings, Add to Website, Configure Widget. Choose Voice, save, and paste the code here.</p>
@@ -45,6 +46,15 @@ function card(a){const b=el('div'),im=a.state==='ready'?el('img',{src:`api/avata
  if(a.state==='ready'){const r=a.report
   b.append(el('p',{className:'small soft',textContent:`${Math.round(r.speech_seconds)} seconds of speech, ${r.nods} filmed ${r.nods===1?'nod':'nods'}, ${r.mouth_pictures} mouth pictures`+(r.speech_rate?`, speaks ${r.speech_rate} syllables a second (the voice agent follows this pace)`:'')}))
   if(r.notes.length)b.append(el('ul',{className:'notes small'},...r.notes.map(n=>el('li',{textContent:n}))))}
+ if(a.state==='ready'){const ag=a.agent||{own:false,label:'Default agent'},box=el('details',{className:'small agent'})
+  box.append(el('summary',{textContent:`Voice agent: ${ag.own?ag.label:'default agent'}`}))
+  const name=el('input',{type:'text',placeholder:'Name, e.g. Sales agent',value:ag.own&&ag.label!=='Own agent'?ag.label:'','aria-label':'Agent name'}),
+   code=el('textarea',{spellcheck:false,autocomplete:'off','aria-label':'Dograh embed code for this avatar',placeholder:'Paste this agent\'s Dograh embed code (Settings, Add to Website, Voice)'}),
+   msg=el('p',{className:'small',role:'status'}),save=el('button',{className:'go',textContent:'Check and use for this avatar'})
+  save.onclick=async()=>{save.disabled=true;msg.textContent='';msg.className='small';try{await api('PUT',`api/avatars/${a.id}/agent`,{embed:code.value,label:name.value});load()}catch(x){msg.textContent=x.message;msg.className='small error';save.disabled=false}}
+  const r2=el('div',{className:'row'},save)
+  if(ag.own)r2.append(el('button',{className:'plain',textContent:'Use the default agent',onclick:async()=>{try{await api('PUT',`api/avatars/${a.id}/agent`,{default:true});load()}catch(x){msg.textContent=x.message}}}))
+  box.append(name,code,r2,msg);b.append(box)}
  const row=el('div',{className:'row'})
  if(a.state==='ready')row.append(el('a',{className:'button go',href:`live/${a.id}`,textContent:'Talk to avatar'}),el('a',{className:'button',href:`live/${a.id}?mode=audio`,textContent:'Test with recording'}),el('a',{className:'button',href:`live/${a.id}?mode=echo`,textContent:'Repeat my voice'}))
  if(a.outdated)b.append(el('p',{className:'small',textContent:'Made with older processing. Process it again for smoother playback (about 2 minutes, the link stays the same).'}))

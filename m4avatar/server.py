@@ -61,6 +61,24 @@ def settings():
     return s
 
 
+def agent_of(d):
+    """This avatar's own Dograh agent, if one was connected to it: {"dograh_token", "dograh_url"?, "label"}."""
+    try:
+        a = json.loads((d / "agent.json").read_text())
+        return a if a.get("dograh_token") else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def settings_for(d):
+    """Dograh connection for one avatar: its own agent, else the one set for all avatars."""
+    s = settings(); a = agent_of(d)
+    if a:
+        s["dograh_token"] = a["dograh_token"]
+        s["dograh_url"] = INSIDE or a.get("dograh_url") or s["dograh_url"]
+    return s
+
+
 def folder(aid):
     if not re.fullmatch(r"[a-f0-9]{12}", aid) or not (DATA / "avatars" / aid).is_dir():
         fail("This avatar does not exist.", 404)
@@ -85,7 +103,9 @@ def describe(d):
             s["outdated"] = json.loads((d / "meta.json").read_text(encoding="utf-8")).get("version", 1) < PROCESSING
         except (FileNotFoundError, ValueError):
             pass
-    return {"id": d.name, "name": info.get("name", "Avatar"), "created": info.get("created", 0), **s}
+    a = agent_of(d)                                        # never the token: this is shown without a password
+    agent = {"own": True, "label": a.get("label") or "Own agent"} if a else {"own": False, "label": "Default agent"}
+    return {"id": d.name, "name": info.get("name", "Avatar"), "created": info.get("created", 0), "agent": agent, **s}
 
 
 @web.middleware
@@ -205,7 +225,7 @@ async def voice(req):
     pace = await asyncio.to_thread(rate.person, d)
     if not pace:
         return web.json_response({})                  # not measured: leave the agent as it is set in Dograh
-    key = agent_key(settings()); v = agent_voice()
+    key = agent_key(settings_for(d)); v = agent_voice()
     speed = v.speed(key, pace["rate"]); asked[d.name] = (speed, time.monotonic())
     log.info("voice speed %s for avatar %s (person %.2f syllables/s, agent %s)", speed, d.name, pace["rate"], v.data.get(key))
     return web.json_response({"initial_context": {"avatar_speech_rate": pace["rate"]},
@@ -252,8 +272,8 @@ async def get_settings(req):
     return web.json_response({"dograh_url": s["dograh_url"], "origin": s["origin"], "inside": bool(INSIDE), "connected": bool(s["dograh_url"] and s["dograh_token"])})
 
 
-async def put_settings(req):
-    b = await req.json(); s = settings()
+def read_embed(b, s):
+    """Apply a pasted embed code (and address) from request body b to connection s."""
     if b.get("embed"):
         try:
             token, api = parse_embed(b["embed"])
@@ -263,13 +283,42 @@ async def put_settings(req):
         s["dograh_url"] = INSIDE or api or s["dograh_url"]
     if b.get("dograh_url") and not INSIDE:
         s["dograh_url"] = b["dograh_url"].strip().rstrip("/")
-    if "origin" in b and not INSIDE:
-        s["origin"] = b["origin"].strip().rstrip("/")
     if not s["dograh_token"]:
         fail("Paste the embed code from Dograh first.")
     if not re.match(r"https?://", s["dograh_url"]):
         fail("Enter the Dograh server address, starting with http:// or https://.")
-    # look before saving, so a wrong code is noticed here and not in the first call
+    return s
+
+
+async def put_settings(req):
+    b = await req.json(); s = settings()
+    if "origin" in b and not INSIDE:
+        s["origin"] = b["origin"].strip().rstrip("/")
+    read_embed(b, s)
+    await check_dograh(req, s)
+    DATA.mkdir(parents=True, exist_ok=True)
+    p = DATA / "settings.json"; p.touch(mode=0o600); p.write_text(json.dumps(s))
+    return await get_settings(req)
+
+
+async def put_agent(req):
+    """Connect one avatar to its own Dograh agent; {"default": true} goes back to the agent set for all avatars."""
+    d = folder(req.match_info["id"]); b = await req.json()
+    if b.get("default"):
+        (d / "agent.json").unlink(missing_ok=True)
+        return web.json_response(describe(d))
+    s = settings(); s["dograh_token"] = ""                 # this avatar's code must be pasted, not inherited
+    read_embed(b, s)
+    await check_dograh(req, s)
+    a = {"dograh_token": s["dograh_token"], "label": (b.get("label") or "").strip()[:60]}
+    if not INSIDE and s["dograh_url"] != settings()["dograh_url"]:
+        a["dograh_url"] = s["dograh_url"]
+    p = d / "agent.json"; p.touch(mode=0o600); p.write_text(json.dumps(a))
+    return web.json_response(describe(d))
+
+
+async def check_dograh(req, s):
+    """Look before saving, so a wrong code is noticed here and not in the first call."""
     origin = s["origin"] or str(req.url.origin())
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=True) as h:
@@ -281,9 +330,6 @@ async def put_settings(req):
                     fail("This Dograh embed is set to Chat. Change its Widget Type to Voice.")
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         fail(f"Dograh could not be reached at {s['dograh_url']}. Check that it is running and the address is right.", 502)
-    DATA.mkdir(parents=True, exist_ok=True)
-    p = DATA / "settings.json"; p.touch(mode=0o600); p.write_text(json.dumps(s))
-    return await get_settings(req)
 
 
 async def test_audio(req):
@@ -324,10 +370,10 @@ async def offer(req):
         fail("This avatar is not ready yet.", 409)
     if len(calls) >= MAX_CALLS:
         fail("The avatar is busy with other visitors. Please try again in a few minutes.", 429)
-    s = settings(); make = None; meter = None
+    s = settings_for(d); make = None; meter = None          # each avatar can have its own agent
     if mode == "dograh":
         if not (s["dograh_url"] and s["dograh_token"]):
-            fail("The Dograh voice agent is not connected yet.", 409)
+            fail("No Dograh voice agent is connected to this avatar yet.", 409)
         # avatar_id lets Dograh ask this app for the voice speed that matches the person: see voice()
         make = lambda t, e: DograhCall(s["dograh_url"], s["dograh_token"], s["origin"] or str(req.url.origin()), t, e,
                                        same_host=bool(INSIDE), context={"avatar_id": d.name})
@@ -421,6 +467,7 @@ def make_app():
                     web.get("/api/avatars", listing), web.post("/api/avatars", create), web.get("/api/avatars/{id}", one),
                     web.delete("/api/avatars/{id}", remove), web.get("/api/avatars/{id}/poster", poster),
                     web.get("/api/avatars/{id}/voice", voice), web.post("/api/avatars/{id}/again", again),
+                    web.put("/api/avatars/{id}/agent", put_agent),
                     web.get("/api/settings", get_settings), web.put("/api/settings", put_settings),
                     web.post("/api/test-audio", test_audio), web.post("/api/offer", offer), web.get("/web-ice", ice)])
     app.on_startup.append(measure_existing)

@@ -22,6 +22,7 @@ The first start downloads the needed packages. Then open http://localhost:8090 i
 
 1. **Add a video.** Processing took about 1 minute for a 2 min 43 s video on a 4-core computer. No GPU is needed.
 2. **Connect Dograh.** In Dograh, open the agent, then Settings, Add to Website, Configure Widget. Choose **Voice**, save, copy the code and paste it into the app. Dograh itself needs no changes. Its cloud and self-hosted versions use the same connection.
+   This is the default agent. To give one avatar a different agent, open **Voice agent** on that avatar in the studio and paste that agent's code. Each avatar keeps its own public link.
 3. **Talk to avatar.**
 
 "Test with recording" and "Repeat my voice" work without Dograh.
@@ -47,7 +48,13 @@ If parts are missing the app still works. It says what was missing and what it d
 - **Nods**: when the visitor pauses or finishes speaking, and now and then as the agent starts a phrase.
 - **Speaking pace** (`rate.py`): processing measures how fast the person speaks, in syllables per second while talking (pauses left out). The voice agent is then asked to talk at that pace. Each call measures how fast the agent actually spoke, so the next call's speed is closer; one call is usually enough. This needs one setting in Dograh, below.
 
+## Several avatars, several agents
+
+Every avatar uses the default agent unless it has one of its own (studio, the avatar's **Voice agent**). The embed token is checked with Dograh before it is saved, kept in the avatar's folder (`agent.json`), and never shown on the public page. **Use the default agent** removes it again. The pace each agent speaks at is learned separately.
+
 ## Make the voice agent follow the person's pace
+
+Do this in **every** Dograh agent that an avatar uses.
 
 In Dograh, open the agent, then its **Start Call** node, **Advanced Settings**:
 
