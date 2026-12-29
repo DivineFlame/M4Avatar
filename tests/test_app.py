@@ -197,3 +197,49 @@ def test_frame_stays_inside_the_picture(monkeypatch):
     x0, y0, w, h = engine._box(nose, eye, (1280, 720), [0, 16, 1280, 704], inset=2)
     assert y0 >= 18 and y0 + h <= 702 and x0 >= 2 and x0 + w <= 1278
 
+
+def test_each_avatar_can_have_its_own_dograh_agent(monkeypatch, tmp_path):
+    import asyncio, base64, json
+    from aiohttp.test_utils import TestClient, TestServer
+    from m4avatar import server
+    monkeypatch.setattr(server, "DATA", tmp_path); monkeypatch.setattr(server, "PASSWORD", "secret")
+    monkeypatch.setattr(server, "INSIDE", "")
+    for aid in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):
+        d = tmp_path / "avatars" / aid; d.mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps({"state": "ready", "report": {"notes": []}}))
+        (d / "speech.json").write_text(json.dumps({"rate": 5.0, "syllables": 900, "talking": 180}))
+    (tmp_path / "settings.json").write_text(json.dumps({"dograh_url": "http://dograh", "dograh_token": "emb_default"}))
+    checked = []
+
+    async def check(req, s):
+        checked.append(s["dograh_token"])
+    monkeypatch.setattr(server, "check_dograh", check)
+    auth = {"Authorization": "Basic " + base64.b64encode(b"m4:secret").decode()}
+    snippet = '<script src="http://dograh:3010/embed/dograh-widget.js?token=emb_sales123&apiEndpoint=http://dograh:8000"></script>'
+
+    async def go():
+        async with TestClient(TestServer(server.make_app())) as c:
+            put = lambda aid, body, h=auth: c.put(f"/api/avatars/{aid}/agent", headers=h, data=json.dumps(body))
+            assert (await put("aaaaaaaaaaaa", {"embed": snippet}, {})).status == 401        # studio password needed
+            r = await put("aaaaaaaaaaaa", {"embed": snippet, "label": "Sales"})
+            assert r.status == 200 and (await r.json())["agent"] == {"own": True, "label": "Sales"}
+            assert checked == ["emb_sales123"]
+            assert (await put("bbbbbbbbbbbb", {"embed": ""})).status == 400                 # nothing pasted: not the default
+            public = await (await c.get("/api/avatars/aaaaaaaaaaaa")).text()
+            assert "emb_sales123" not in public and "Sales" in public
+            assert (await (await c.get("/api/avatars/bbbbbbbbbbbb")).json())["agent"]["own"] is False
+    asyncio.run(go())
+    a, b = tmp_path / "avatars" / "aaaaaaaaaaaa", tmp_path / "avatars" / "bbbbbbbbbbbb"
+    assert server.settings_for(a)["dograh_token"] == "emb_sales123" and server.settings_for(a)["dograh_url"] == "http://dograh:8000"
+    assert server.settings_for(b)["dograh_token"] == "emb_default"
+    assert server.agent_key(server.settings_for(a)) != server.agent_key(server.settings_for(b))   # paces learned apart
+    monkeypatch.setattr(server, "INSIDE", "http://api:8000")                                     # Dograh on this server
+    assert server.settings_for(a)["dograh_url"] == "http://api:8000"
+
+    async def back():
+        async with TestClient(TestServer(server.make_app())) as c:
+            r = await c.put("/api/avatars/aaaaaaaaaaaa/agent", headers=auth, data='{"default": true}')
+            assert (await r.json())["agent"]["own"] is False
+    asyncio.run(back())
+    assert server.settings_for(a)["dograh_token"] == "emb_default"
+
