@@ -71,12 +71,38 @@ def agent_of(d):
 
 
 def settings_for(d):
-    """Dograh connection for one avatar: its own agent, else the one set for all avatars."""
+    """Dograh connection for one avatar: always its own agent. Avatars never share one by default."""
     s = settings(); a = agent_of(d)
-    if a:
-        s["dograh_token"] = a["dograh_token"]
-        s["dograh_url"] = INSIDE or a.get("dograh_url") or s["dograh_url"]
+    s["dograh_token"] = a.get("dograh_token", "")
+    s["dograh_url"] = INSIDE or a.get("dograh_url") or s["dograh_url"]
     return s
+
+
+def save_agent(d, token, url, label):
+    a = {"dograh_token": token, "label": (label or "").strip()[:60]}
+    if not INSIDE and url and url != settings()["dograh_url"]:
+        a["dograh_url"] = url
+    p = d / "agent.json"; p.touch(mode=0o600); p.write_text(json.dumps(a))
+
+
+def split_shared_agent():
+    """Before each avatar had its own agent, one code was shared by all. Give every avatar that used it its own copy,
+    once, so nothing stops working; from then on changing one avatar's code changes only that avatar."""
+    p = DATA / "settings.json"
+    try:
+        s = json.loads(p.read_text())
+    except (FileNotFoundError, ValueError):
+        s = {}
+    token = s.get("dograh_token") or os.environ.get("DOGRAH_EMBED_TOKEN", "")
+    if s.get("agents_split") or not token:
+        return
+    root = DATA / "avatars"
+    for d in sorted(root.iterdir()) if root.exists() else []:
+        if d.is_dir() and not agent_of(d):
+            save_agent(d, token, s.get("dograh_url", ""), "")
+            log.info("avatar %s keeps the agent it used so far, now as its own", d.name)
+    s["agents_split"] = True; s.pop("dograh_token", None)
+    DATA.mkdir(parents=True, exist_ok=True); p.touch(mode=0o600); p.write_text(json.dumps(s))
 
 
 def folder(aid):
@@ -104,7 +130,7 @@ def describe(d):
         except (FileNotFoundError, ValueError):
             pass
     a = agent_of(d)                                        # never the token: this is shown without a password
-    agent = {"own": True, "label": a.get("label") or "Own agent"} if a else {"own": False, "label": "Default agent"}
+    agent = {"own": True, "label": a.get("label") or "Voice agent"} if a else {"own": False, "label": "No voice agent yet"}
     return {"id": d.name, "name": info.get("name", "Avatar"), "created": info.get("created", 0), "agent": agent, **s}
 
 
@@ -145,7 +171,7 @@ async def save_part(part, path):
 
 
 async def create(req):
-    name, consent, src, aid = "", False, None, secrets.token_hex(6)
+    name, consent, src, aid, embed, label = "", False, None, secrets.token_hex(6), "", ""
     d = DATA / "avatars" / aid
     try:
         async for part in await req.multipart():
@@ -153,6 +179,10 @@ async def create(req):
                 name = (await part.text()).strip()[:60]
             elif part.name == "consent":
                 consent = (await part.text()) == "yes"
+            elif part.name == "embed":
+                embed = (await part.text()).strip()
+            elif part.name == "agent_label":
+                label = (await part.text()).strip()
             elif part.name == "video":
                 if not consent:
                     fail("Please confirm that the person in the video agrees to this.")
@@ -163,6 +193,11 @@ async def create(req):
                 await save_part(part, src)
         if not src:
             fail("No video was received.")
+        if embed:                                          # this avatar's own agent, checked before the video is processed
+            s = settings(); s["dograh_token"] = ""
+            read_embed({"embed": embed}, s)
+            await check_dograh(req, s)
+            save_agent(d, s["dograh_token"], s["dograh_url"], label)
     except BaseException:
         shutil.rmtree(d, ignore_errors=True)
         raise
@@ -190,8 +225,18 @@ async def run_job(aid, d, src, name):
 
 
 async def listing(req):
+    """Studio list. Says which avatars share one Dograh agent, so that can be put right."""
     root = DATA / "avatars"
-    return web.json_response(sorted((describe(d) for d in root.iterdir() if d.is_dir()), key=lambda a: -a["created"]) if root.exists() else [])
+    dirs = [d for d in root.iterdir() if d.is_dir()] if root.exists() else []
+    out, by_token = [], {}
+    for d in dirs:
+        a = describe(d); out.append(a)
+        if t := agent_of(d).get("dograh_token"):
+            by_token.setdefault(t, []).append(a)
+    for same in by_token.values():
+        for a in same:
+            a["agent"]["shared_with"] = [b["name"] for b in same if b is not a]
+    return web.json_response(sorted(out, key=lambda a: -a["created"]))
 
 
 async def one(req):
@@ -269,7 +314,7 @@ async def remove(req):
 
 async def get_settings(req):
     s = settings()
-    return web.json_response({"dograh_url": s["dograh_url"], "origin": s["origin"], "inside": bool(INSIDE), "connected": bool(s["dograh_url"] and s["dograh_token"])})
+    return web.json_response({"dograh_url": s["dograh_url"], "origin": s["origin"], "inside": bool(INSIDE)})
 
 
 def read_embed(b, s):
@@ -291,29 +336,40 @@ def read_embed(b, s):
 
 
 async def put_settings(req):
-    b = await req.json(); s = settings()
+    """Where Dograh is and the website address it allows. Agents (embed codes) belong to each avatar, see put_agent."""
+    b = await req.json(); s = settings(); s.pop("dograh_token", None)
+    if b.get("embed"):
+        fail("Paste an agent's code on its avatar (Voice agent), so each avatar keeps its own agent.")
     if "origin" in b and not INSIDE:
         s["origin"] = b["origin"].strip().rstrip("/")
-    read_embed(b, s)
-    await check_dograh(req, s)
+    if b.get("dograh_url") and not INSIDE:
+        s["dograh_url"] = b["dograh_url"].strip().rstrip("/")
+    if s["dograh_url"] and not re.match(r"https?://", s["dograh_url"]):
+        fail("Enter the Dograh server address, starting with http:// or https://.")
     DATA.mkdir(parents=True, exist_ok=True)
-    p = DATA / "settings.json"; p.touch(mode=0o600); p.write_text(json.dumps(s))
+    p = DATA / "settings.json"
+    try:
+        old = json.loads(p.read_text())
+    except (FileNotFoundError, ValueError):
+        old = {}
+    p.touch(mode=0o600); p.write_text(json.dumps(old | {k: s[k] for k in ("dograh_url", "origin")}))
     return await get_settings(req)
 
 
 async def put_agent(req):
-    """Connect one avatar to its own Dograh agent; {"default": true} goes back to the agent set for all avatars."""
+    """Connect one avatar to its own Dograh agent: {"embed", "label"}; {"label"} renames it; {"remove": true} disconnects it."""
     d = folder(req.match_info["id"]); b = await req.json()
-    if b.get("default"):
+    if b.get("remove"):
         (d / "agent.json").unlink(missing_ok=True)
+        return web.json_response(describe(d))
+    old = agent_of(d)
+    if not b.get("embed") and old and b.get("label") is not None:          # only the name changes
+        save_agent(d, old["dograh_token"], old.get("dograh_url", ""), b["label"])
         return web.json_response(describe(d))
     s = settings(); s["dograh_token"] = ""                 # this avatar's code must be pasted, not inherited
     read_embed(b, s)
     await check_dograh(req, s)
-    a = {"dograh_token": s["dograh_token"], "label": (b.get("label") or "").strip()[:60]}
-    if not INSIDE and s["dograh_url"] != settings()["dograh_url"]:
-        a["dograh_url"] = s["dograh_url"]
-    p = d / "agent.json"; p.touch(mode=0o600); p.write_text(json.dumps(a))
+    save_agent(d, s["dograh_token"], s["dograh_url"], b.get("label") or old.get("label", ""))
     return web.json_response(describe(d))
 
 
@@ -470,6 +526,7 @@ def make_app():
                     web.put("/api/avatars/{id}/agent", put_agent),
                     web.get("/api/settings", get_settings), web.put("/api/settings", put_settings),
                     web.post("/api/test-audio", test_audio), web.post("/api/offer", offer), web.get("/web-ice", ice)])
+    app.on_startup.append(lambda app: asyncio.to_thread(split_shared_agent))
     app.on_startup.append(measure_existing)
     app.on_cleanup.append(cleanup)
     return app
