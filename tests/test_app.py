@@ -286,3 +286,68 @@ def test_camera_pan_is_not_used():
     cut, bad, _ = process.picture_changes(act, bars, eye, nose, ok, (854, 480), pan)
     assert cut[100] and bad[99:108].all() and not bad[20:90].any() and not bad[120:].any()
 
+
+def test_video_arrives_in_pieces_and_resumes(monkeypatch, tmp_path):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from m4avatar import server
+    monkeypatch.setattr(server, "DATA", tmp_path); monkeypatch.setattr(server, "jobs", {}); got = {}
+
+    async def run_job(aid, d, src, name):
+        got.update(video=src.read_bytes(), name=name, ext=src.suffix)
+    monkeypatch.setattr(server, "run_job", run_job)
+
+    async def go():
+        async with TestClient(TestServer(server.make_app())) as c:
+            start = {"name": "Maya", "consent": True, "filename": "me.MP4", "size": 10}
+            assert (await c.post("/api/uploads", json={**start, "consent": False})).status == 400
+            assert (await c.post("/api/uploads", json={**start, "filename": "me.exe"})).status == 400
+            url = "/api/uploads/" + (await (await c.post("/api/uploads", json=start)).json())["id"]
+            put = lambda at, b: c.put(f"{url}?at={at}", data=b)
+            assert (await (await put(0, b"01234")).json())["received"] == 5
+            assert (await (await put(0, b"01234")).json())["received"] == 5      # a repeated piece is not added twice
+            assert (await put(5, b"567890")).status == 400                       # more than announced
+            assert (await c.put("/api/uploads/..%2f..%2fx?at=0", data=b"x")).status == 404
+    asyncio.run(go())
+
+    async def whole():
+        async with TestClient(TestServer(server.make_app())) as c:
+            url = "/api/uploads/" + (await (await c.post("/api/uploads", json={"name": "", "consent": True, "filename": "a.mov", "size": 10})).json())["id"]
+            await c.put(url + "?at=0", data=b"01234")
+            for _ in range(2):                                                   # the last answer may get lost
+                assert (await (await c.put(url + "?at=5", data=b"56789")).json())["received"] == 10
+            await asyncio.sleep(0)
+    asyncio.run(whole())
+    assert got == {"video": b"0123456789", "name": "Avatar", "ext": ".mov"}
+
+
+def test_upload_in_pieces_keeps_its_own_agent(monkeypatch, tmp_path):
+    import asyncio, json
+    from aiohttp.test_utils import TestClient, TestServer
+    from m4avatar import server
+    monkeypatch.setattr(server, "DATA", tmp_path); monkeypatch.setattr(server, "INSIDE", ""); monkeypatch.setattr(server, "jobs", {})
+    checked = []
+
+    async def check(req, s):
+        if s["dograh_token"] == "emb_bad":
+            server.fail("Dograh did not accept this code.")
+        checked.append(s["dograh_token"])
+
+    async def run_job(aid, d, src, name):
+        pass
+    monkeypatch.setattr(server, "check_dograh", check); monkeypatch.setattr(server, "run_job", run_job)
+    code = lambda t: f'<script src="http://dograh:3010/embed/dograh-widget.js?token={t}&apiEndpoint=http://dograh:8000"></script>'
+
+    async def go():
+        async with TestClient(TestServer(server.make_app())) as c:
+            start = {"name": "Maya", "consent": True, "filename": "me.mp4", "size": 4}
+            r = await c.post("/api/uploads", json={**start, "embed": code("emb_bad")})
+            assert r.status == 400 and not (tmp_path / "uploads").exists()           # refused before any video is sent
+            uid = (await (await c.post("/api/uploads", json={**start, "embed": code("emb_sales1"), "agent_label": "Sales"})).json())["id"]
+            assert (await (await c.put(f"/api/uploads/{uid}?at=0", data=b"abcd")).json())["received"] == 4
+            return uid
+    uid = asyncio.run(go())
+    d = tmp_path / "avatars" / uid
+    assert json.loads((d / "agent.json").read_text()) == {"dograh_token": "emb_sales1", "label": "Sales", "dograh_url": "http://dograh:8000"}
+    assert checked == ["emb_sales1"] and not (tmp_path / "uploads" / uid).exists()
+

@@ -9,6 +9,7 @@ Turns a 3 to 4 minute video of a person into a live avatar. Visitors talk to it 
 | `m4avatar/` | The avatar app: video processing, live calls, studio page |
 | `visitor-page/` | Small page for visitors, hosted on AWS Amplify. It connects to the server. |
 | `deploy/aws/` | Puts the avatar app and Dograh on one AWS server. [Steps and cost](deploy/aws/README.md) |
+| `deploy/dokploy/` | Runs both with Dokploy on your own server, using `docker-compose.dokploy.yml`. [Steps](deploy/dokploy/README.md) |
 | `deploy/server/` | What that server runs, including Dograh 1.55.0's own deployment files |
 | `samples/` | A drawn character and a voice recording for trying it out |
 | `tests/` | Quick checks |
